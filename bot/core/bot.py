@@ -8,6 +8,8 @@ GitHub: https://github.com/jvherck
 from __future__ import annotations
 
 import asyncio
+import math
+import pkgutil
 import sys
 import time
 import traceback
@@ -15,12 +17,22 @@ from pathlib import Path
 from typing import Any
 
 import discord
-from discord.ext import commands
+from discord import app_commands
+from discord.ext import commands, tasks
 
 from bot.core.config import BotConfig, PresenceStatus, PresenceType
+from bot.core.tree import BotCommandTree
 from bot.database.manager import DatabaseManager
-from bot.database.models import CommandLog, ErrorLog
+from bot.database.models import CommandLog, ErrorLog, GuildConfig
 from bot.utils.logger import setup_discord_logging, setup_logger
+
+try:
+    import uvloop
+except ImportError:  # Not installed, or on Windows
+    uvloop = None
+
+COGS_DIR = Path(__file__).resolve().parent.parent / "cogs"
+COGS_PACKAGE = "bot.cogs"
 
 
 class DiscordBot(commands.Bot):
@@ -32,9 +44,11 @@ class DiscordBot(commands.Bot):
     - Database integration
     - Advanced logging
     - Error tracking
-    - Command usage logging
+    - Command usage logging (prefix and slash commands)
+    - Global per-user rate limiting
     - Automatic cog loading
     - Presence management
+    - Per-guild prefixes (cached)
     """
 
     def __init__(
@@ -61,12 +75,21 @@ class DiscordBot(commands.Bot):
         self.logger = setup_logger(self.config.bot_name, self.config)
         setup_discord_logging(self.config)
 
+        if self.config.owner_ids:
+            kwargs.setdefault("owner_ids", self.config.owner_ids)
+
         # Initialize parent Bot class
         super().__init__(
             *args,
             command_prefix=self._get_prefix,
             intents=intents,
             help_command=commands.DefaultHelpCommand(),
+            tree_cls=BotCommandTree,
+            # Setting the presence here (instead of in on_ready) also applies it after reconnects
+            activity=self._build_activity(),
+            status=self._build_status(),
+            # Don't ping @everyone/@here or roles by accident, e.g. when echoing user input
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=True),
             **kwargs,
         )
 
@@ -75,8 +98,24 @@ class DiscordBot(commands.Bot):
         self.start_time: float | None = None
         self._is_ready = False
 
+        # Guild ID -> custom prefix (None if the guild uses the default prefix)
+        self._prefix_cache: dict[int, str | None] = {}
+
+        # Global per-user rate limit shared by prefix and slash commands
+        self.rate_limit_cooldown: commands.Cooldown | None = None
+        self.rate_limiter: commands.CooldownMapping | None = None
+        if self.config.max_commands_per_minute > 0:
+            self.rate_limit_cooldown = commands.Cooldown(self.config.max_commands_per_minute, 60)
+            self.rate_limiter = commands.CooldownMapping(self.rate_limit_cooldown, self._rate_limit_key)
+            # call_once: run once per invocation, not again for every command the help command lists
+            self.add_check(self._global_rate_limit_check, call_once=True)
+
         self.logger.info(f"Initializing {self.config.bot_name} v{self.config.bot_version}")
         self.logger.info(f"Environment: {self.config.environment.value}")
+
+    # ------------------------------------------------------------------
+    # Prefixes
+    # ------------------------------------------------------------------
 
     async def _get_prefix(self, bot: DiscordBot, message: discord.Message) -> list[str]:
         """
@@ -91,22 +130,61 @@ class DiscordBot(commands.Bot):
         """
         prefixes = [self.config.discord_prefix]
 
-        # Check for guild-specific prefix
-        if message.guild and self.db:
-            try:
-                from bot.database.models import GuildConfig
-
-                guild_config = await self.db.get(GuildConfig, message.guild.id, "guild_id")
-                if guild_config and guild_config.prefix:
-                    prefixes.insert(0, guild_config.prefix)
-            except Exception as e:
-                self.logger.error(f"Error fetching guild prefix: {e}")
+        if message.guild:
+            guild_prefix = await self.get_guild_prefix(message.guild.id)
+            if guild_prefix and guild_prefix != self.config.discord_prefix:
+                prefixes.insert(0, guild_prefix)
 
         return commands.when_mentioned_or(*prefixes)(bot, message)
 
+    async def get_guild_prefix(self, guild_id: int) -> str | None:
+        """
+        Get the custom prefix of a guild (cached, so the database isn't queried for every message).
+
+        Args:
+            guild_id: Guild ID
+
+        Returns:
+            The custom prefix, or None if the guild uses the default prefix
+        """
+        if guild_id in self._prefix_cache:
+            return self._prefix_cache[guild_id]
+
+        prefix = None
+        if self.db:
+            try:
+                guild_config = await self.db.get(GuildConfig, guild_id, "guild_id")
+                prefix = guild_config.prefix if guild_config else None
+            except Exception as e:
+                self.logger.error(f"Error fetching guild prefix: {e}")
+                return None
+
+        self._prefix_cache[guild_id] = prefix
+        return prefix
+
+    async def set_guild_prefix(self, guild_id: int, prefix: str | None) -> None:
+        """
+        Set (or reset with None) the custom prefix of a guild.
+
+        Args:
+            guild_id: Guild ID
+            prefix: New prefix, or None to use the default prefix
+        """
+        if not self.db:
+            raise RuntimeError("Database not initialized")
+
+        guild_config = await self.db.get(GuildConfig, guild_id, "guild_id") or GuildConfig(guild_id=guild_id)
+        guild_config.prefix = prefix
+        await self.db.update(guild_config)
+        self._prefix_cache[guild_id] = prefix
+
+    # ------------------------------------------------------------------
+    # Startup
+    # ------------------------------------------------------------------
+
     async def setup_hook(self) -> None:
         """
-        Async setup hook called before the bot starts.
+        Async setup hook called before the bot connects to the gateway.
 
         This is where we initialize database, load cogs, and perform
         other async setup operations.
@@ -119,8 +197,12 @@ class DiscordBot(commands.Bot):
         # Load extensions/cogs
         await self._load_extensions()
 
-        # Set up command error handler
-        self.tree.error(self._on_app_command_error)
+        # Sync slash commands to the dev guild in debug mode (instant, unlike global syncs)
+        if self.config.debug_mode and self.config.dev_guild_id:
+            await self._sync_dev_guild()
+
+        if self.config.healthcheck_file:
+            self._healthcheck_heartbeat.start()
 
         self.logger.info("Setup hook completed")
 
@@ -129,17 +211,30 @@ class DiscordBot(commands.Bot):
         try:
             self.db = DatabaseManager(self.config, self.logger)
             await self.db.initialize()
-            self.logger.info("Database initialized successfully")
         except Exception as e:
             self.logger.critical(f"Failed to initialize database: {e}")
             self.logger.critical(traceback.format_exc())
             raise
 
+    @staticmethod
+    def available_extensions() -> list[str]:
+        """
+        Get the names of all extensions in the cogs directory.
+
+        Both modules (`bot/cogs/name.py`) and packages (`bot/cogs/name/__init__.py`) are supported.
+        Names starting with an underscore are skipped.
+
+        Returns:
+            Sorted list of extension names (without the `bot.cogs.` prefix)
+        """
+        return sorted(
+            module.name for module in pkgutil.iter_modules([str(COGS_DIR)]) if not module.name.startswith("_")
+        )
+
     async def _load_extensions(self) -> None:
         """Load all extension cogs from the cogs directory."""
-        cogs_dir = Path("bot/cogs")
-        if not cogs_dir.exists():
-            self.logger.warning(f"Cogs directory not found: {cogs_dir}")
+        if not COGS_DIR.exists():
+            self.logger.warning(f"Cogs directory not found: {COGS_DIR}")
             return
 
         # Get list of cogs to ignore
@@ -150,16 +245,13 @@ class DiscordBot(commands.Bot):
         loaded = 0
         failed = 0
 
-        for cog_file in cogs_dir.glob("*.py"):
-            if cog_file.name.startswith("_"):
-                continue
-
+        for name in self.available_extensions():
             # Check if this cog should be ignored
-            if cog_file.stem in ignored_cogs:
-                self.logger.info(f"Skipping ignored cog: {cog_file.stem}")
+            if name in ignored_cogs:
+                self.logger.info(f"Skipping ignored cog: {name}")
                 continue
 
-            cog_name = f"bot.cogs.{cog_file.stem}"
+            cog_name = f"{COGS_PACKAGE}.{name}"
             try:
                 await self.load_extension(cog_name)
                 self.logger.info(f"Loaded extension: {cog_name}")
@@ -170,6 +262,16 @@ class DiscordBot(commands.Bot):
                 failed += 1
 
         self.logger.info(f"Extension loading complete: {loaded} loaded, {failed} failed")
+
+    async def _sync_dev_guild(self) -> None:
+        """Copy global commands to the dev guild and sync them there."""
+        try:
+            guild = discord.Object(id=self.config.dev_guild_id)
+            self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            self.logger.info(f"Synced {len(synced)} commands to dev guild {self.config.dev_guild_id}")
+        except discord.HTTPException as e:
+            self.logger.error(f"Failed to sync dev guild commands: {e}")
 
     async def on_ready(self) -> None:
         """Called when the bot is ready and connected to Discord."""
@@ -185,51 +287,77 @@ class DiscordBot(commands.Bot):
         self.logger.info(f"Logged in as: {self.user.name} (ID: {self.user.id})")
         self.logger.info(f"Discord.py version: {discord.__version__}")
         self.logger.info(f"Python version: {sys.version.split()[0]}")
+        self.logger.info(f"Event loop: {type(asyncio.get_running_loop()).__module__}")
         self.logger.info(f"Guilds: {len(self.guilds)}")
         self.logger.info(f"Users: {len(self.users)}")
         self.logger.info("=" * 50)
 
-        # Set presence
-        if self.config.enable_presence_update:
-            await self._set_presence()
+    # ------------------------------------------------------------------
+    # Presence
+    # ------------------------------------------------------------------
 
-        # Sync slash commands in dev mode
-        if self.config.debug_mode and self.config.dev_guild_id:
-            try:
-                guild = discord.Object(id=self.config.dev_guild_id)
-                self.tree.copy_global_to(guild=guild)
-                await self.tree.sync(guild=guild)
-                self.logger.info(f"Synced commands to dev guild {self.config.dev_guild_id}")
-            except Exception as e:
-                self.logger.error(f"Failed to sync dev guild commands: {e}")
+    def _build_activity(self) -> discord.BaseActivity | None:
+        """Build the bot activity from the config."""
+        if not self.config.enable_presence_update:
+            return None
 
-    async def _set_presence(self) -> None:
-        """Set bot presence/status."""
-        try:
-            activity_type_map = {
-                PresenceType.PLAYING: discord.ActivityType.playing,
-                PresenceType.WATCHING: discord.ActivityType.watching,
-                PresenceType.LISTENING: discord.ActivityType.listening,
-                PresenceType.STREAMING: discord.ActivityType.streaming,
-            }
+        text = self.config.presence_text
+        presence_type = self.config.presence_type
 
-            status_map = {
-                PresenceStatus.ONLINE: discord.Status.online,
-                PresenceStatus.IDLE: discord.Status.idle,
-                PresenceStatus.DND: discord.Status.dnd,
-                PresenceStatus.INVISIBLE: discord.Status.invisible,
-            }
+        if presence_type == PresenceType.CUSTOM:
+            return discord.CustomActivity(name=text)
 
-            activity = discord.Activity(
-                type=activity_type_map[self.config.presence_type],
-                name=self.config.presence_text,
-            )
+        if presence_type == PresenceType.STREAMING:
+            if self.config.presence_url:
+                return discord.Streaming(name=text, url=self.config.presence_url)
+            self.logger.warning("PRESENCE_TYPE=streaming requires PRESENCE_URL, falling back to 'playing'")
+            presence_type = PresenceType.PLAYING
 
-            await self.change_presence(activity=activity, status=status_map[self.config.presence_status])
+        return discord.Activity(type=discord.ActivityType[presence_type.value], name=text)
 
-            self.logger.info(f"Presence set: {self.config.presence_type.value} " f"{self.config.presence_text}")
-        except Exception as e:
-            self.logger.error(f"Failed to set presence: {e}")
+    def _build_status(self) -> discord.Status:
+        """Build the bot status from the config."""
+        status_map = {
+            PresenceStatus.ONLINE: discord.Status.online,
+            PresenceStatus.IDLE: discord.Status.idle,
+            PresenceStatus.DND: discord.Status.dnd,
+            PresenceStatus.INVISIBLE: discord.Status.invisible,
+        }
+        return status_map[self.config.presence_status]
+
+    # ------------------------------------------------------------------
+    # Rate limiting
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _rate_limit_key(obj: discord.Message | discord.Interaction) -> int:
+        """Rate limit bucket key: the user who invoked the command."""
+        return obj.author.id if isinstance(obj, discord.Message) else obj.user.id
+
+    def check_rate_limit(self, obj: discord.Message | discord.Interaction) -> float | None:
+        """
+        Consume one use of the global per-user rate limit.
+
+        Args:
+            obj: The message (prefix commands) or interaction (app commands)
+
+        Returns:
+            Seconds to wait if the user is rate limited, otherwise None
+        """
+        if self.rate_limiter is None:
+            return None
+        return self.rate_limiter.update_rate_limit(obj)
+
+    async def _global_rate_limit_check(self, ctx: commands.Context) -> bool:
+        """Global check applying the per-user rate limit to prefix commands."""
+        retry_after = self.check_rate_limit(ctx.message)
+        if retry_after is not None:
+            raise commands.CommandOnCooldown(self.rate_limit_cooldown, retry_after, commands.BucketType.user)
+        return True
+
+    # ------------------------------------------------------------------
+    # Prefix command events
+    # ------------------------------------------------------------------
 
     async def on_command(self, ctx: commands.Context) -> None:
         """
@@ -240,7 +368,8 @@ class DiscordBot(commands.Bot):
         """
         if self.config.enable_command_logging:
             self.logger.info(
-                f"Command '{ctx.command.name}' invoked by {ctx.author} " f"in {ctx.guild.name if ctx.guild else 'DM'}"
+                f"Command '{ctx.command.qualified_name}' invoked by {ctx.author} "
+                f"in {ctx.guild.name if ctx.guild else 'DM'}"
             )
 
     async def on_command_completion(self, ctx: commands.Context) -> None:
@@ -261,68 +390,70 @@ class DiscordBot(commands.Bot):
             ctx: Command context
             error: The error that occurred
         """
-        # Log to database
-        if self.config.enable_error_reporting and self.db:
-            await self._log_command(ctx, success=False, error=error)
-            await self._log_error(error, ctx=ctx)
-
-        # Handle specific errors
         if isinstance(error, commands.CommandNotFound):
             return  # Ignore command not found errors
 
-        if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(f"❌ Missing required argument: `{error.param.name}`")
+        # Let commands and cogs with their own error handler deal with it
+        if ctx.command and ctx.command.has_error_handler():
+            return
+        if ctx.cog and ctx.cog.has_error_handler():
             return
 
-        if isinstance(error, commands.MissingPermissions):
+        if self.config.enable_command_logging and self.db:
+            await self._log_command(ctx, success=False, error=error)
+
+        if isinstance(error, commands.MissingRequiredArgument):
+            await ctx.send(f"❌ Missing required argument: `{error.param.name}`")
+        elif isinstance(error, commands.UserInputError):
+            await ctx.send(f"❌ {error}")
+        elif isinstance(error, commands.MissingPermissions):
             await ctx.send(
                 f"❌ You don't have permission to use this command. "
                 f"Required: {', '.join(error.missing_permissions)}"
             )
-            return
+        elif isinstance(error, commands.BotMissingPermissions):
+            await ctx.send(f"❌ I don't have the required permissions. Missing: {', '.join(error.missing_permissions)}")
+        elif isinstance(error, commands.CommandOnCooldown):
+            await ctx.send(f"⏰ This command is on cooldown. Try again in {error.retry_after:.1f} seconds.")
+        elif isinstance(error, commands.NoPrivateMessage):
+            await ctx.send("❌ This command can't be used in DMs.")
+        elif isinstance(error, (commands.NotOwner, commands.DisabledCommand)):
+            return  # Don't reveal owner-only or disabled commands
+        elif isinstance(error, commands.CheckFailure):
+            await ctx.send("❌ You can't use this command.")
+        else:
+            # Unexpected error: unwrap CommandInvokeError to get the original exception
+            original = getattr(error, "original", error)
+            self.logger.error(f"Command error in {ctx.command}: {original}", exc_info=original)
+            if self.config.enable_error_reporting and self.db:
+                await self.log_error(original, ctx=ctx)
+            await ctx.send("❌ An unexpected error occurred while executing the command.")
 
-        if isinstance(error, commands.BotMissingPermissions):
-            await ctx.send(
-                f"❌ I don't have the required permissions. " f"Missing: {', '.join(error.missing_permissions)}"
-            )
-            return
+    # ------------------------------------------------------------------
+    # App command events (errors are handled in BotCommandTree.on_error)
+    # ------------------------------------------------------------------
 
-        if isinstance(error, commands.CommandOnCooldown):
-            await ctx.send(f"⏰ This command is on cooldown. " f"Try again in {error.retry_after:.1f} seconds.")
-            return
-
-        # Log unexpected errors
-        self.logger.error(f"Command error in {ctx.command}: {error}", exc_info=error)
-        await ctx.send("❌ An unexpected error occurred while executing the command.")
-
-    async def _on_app_command_error(
-        self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError
+    async def on_app_command_completion(
+        self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu
     ) -> None:
         """
-        Global app command (slash command) error handler.
+        Called when an app command (slash command or context menu) completes successfully.
 
         Args:
-            interaction: Discord interaction
-            error: The error that occurred
+            interaction: The interaction
+            command: The command that was invoked
         """
-        if self.config.enable_error_reporting and self.db:
-            await self._log_error(error, interaction=interaction)
+        if self.config.enable_command_logging:
+            self.logger.info(
+                f"App command '{command.qualified_name}' invoked by {interaction.user} "
+                f"in {interaction.guild.name if interaction.guild else 'DM'}"
+            )
+            if self.db:
+                await self.log_app_command(interaction, command, success=True)
 
-        self.logger.error(f"App command error: {error}", exc_info=error)
-
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    "❌ An error occurred while executing the command.",
-                    ephemeral=True,
-                )
-            else:
-                await interaction.response.send_message(
-                    "❌ An error occurred while executing the command.",
-                    ephemeral=True,
-                )
-        except Exception:
-            pass
+    # ------------------------------------------------------------------
+    # Database logging
+    # ------------------------------------------------------------------
 
     async def _log_command(
         self,
@@ -331,7 +462,7 @@ class DiscordBot(commands.Bot):
         error: Exception | None = None,
     ) -> None:
         """
-        Log command usage to database.
+        Log prefix command usage to database.
 
         Args:
             ctx: Command context
@@ -345,19 +476,55 @@ class DiscordBot(commands.Bot):
                 user_id=ctx.author.id,
                 command_name=ctx.command.qualified_name if ctx.command else "unknown",
                 command_args=(
-                    ctx.message.content[len(ctx.prefix) + len(ctx.invoked_with) :].strip() if ctx.invoked_with else None
+                    ctx.message.content[len(ctx.prefix) + len(ctx.invoked_with) :].strip()
+                    if ctx.prefix and ctx.invoked_with
+                    else None
                 ),
                 is_slash_command=False,
                 success=success,
                 error_message=str(error) if error else None,
+                execution_time=(discord.utils.utcnow() - ctx.message.created_at).total_seconds(),
             )
             await self.db.create(command_log)
         except Exception as e:
             self.logger.error(f"Failed to log command: {e}")
 
-    async def _log_error(
+    async def log_app_command(
         self,
-        error: Exception,
+        interaction: discord.Interaction,
+        command: app_commands.Command | app_commands.ContextMenu,
+        success: bool = True,
+        error: Exception | None = None,
+    ) -> None:
+        """
+        Log app command usage to database.
+
+        Args:
+            interaction: The interaction
+            command: The command that was invoked
+            success: Whether command executed successfully
+            error: Optional error if command failed
+        """
+        try:
+            options = " ".join(f"{name}={value}" for name, value in interaction.namespace)
+            command_log = CommandLog(
+                guild_id=interaction.guild_id,
+                channel_id=interaction.channel_id or 0,
+                user_id=interaction.user.id,
+                command_name=command.qualified_name,
+                command_args=options or None,
+                is_slash_command=True,
+                success=success,
+                error_message=str(error) if error else None,
+                execution_time=(discord.utils.utcnow() - interaction.created_at).total_seconds(),
+            )
+            await self.db.create(command_log)
+        except Exception as e:
+            self.logger.error(f"Failed to log app command: {e}")
+
+    async def log_error(
+        self,
+        error: BaseException,
         ctx: commands.Context | None = None,
         interaction: discord.Interaction | None = None,
     ) -> None:
@@ -370,15 +537,24 @@ class DiscordBot(commands.Bot):
             interaction: Optional interaction
         """
         try:
+            if ctx:
+                guild_id = ctx.guild.id if ctx.guild else None
+                channel_id = ctx.channel.id
+                user_id = ctx.author.id
+                command_name = ctx.command.qualified_name if ctx.command else None
+            elif interaction:
+                guild_id = interaction.guild_id
+                channel_id = interaction.channel_id
+                user_id = interaction.user.id
+                command_name = interaction.command.qualified_name if interaction.command else None
+            else:
+                guild_id = channel_id = user_id = command_name = None
+
             error_log = ErrorLog(
-                guild_id=(ctx.guild.id if ctx and ctx.guild else interaction.guild_id if interaction else None),
-                channel_id=(ctx.channel.id if ctx else interaction.channel_id if interaction else None),
-                user_id=(ctx.author.id if ctx else interaction.user.id if interaction else None),
-                command_name=(
-                    ctx.command.qualified_name
-                    if ctx and ctx.command
-                    else interaction.command.name if interaction and interaction.command else None
-                ),
+                guild_id=guild_id,
+                channel_id=channel_id,
+                user_id=user_id,
+                command_name=command_name,
                 error_type=type(error).__name__,
                 error_message=str(error),
                 traceback="".join(traceback.format_exception(type(error), error, error.__traceback__)),
@@ -387,16 +563,36 @@ class DiscordBot(commands.Bot):
         except Exception as e:
             self.logger.error(f"Failed to log error: {e}")
 
+    # ------------------------------------------------------------------
+    # Health check
+    # ------------------------------------------------------------------
+
+    @tasks.loop(seconds=30)
+    async def _healthcheck_heartbeat(self) -> None:
+        """Touch the health check file while the bot is connected, so Docker can detect a hung bot."""
+        if self.is_ready() and not self.is_closed() and math.isfinite(self.latency):
+            Path(self.config.healthcheck_file).touch()
+
+    @_healthcheck_heartbeat.before_loop
+    async def _before_healthcheck_heartbeat(self) -> None:
+        await self.wait_until_ready()
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
     async def close(self) -> None:
         """Close bot and cleanup resources."""
         self.logger.info("Shutting down bot...")
 
-        # Close database connection
-        if self.db:
-            await self.db.close()
+        self._healthcheck_heartbeat.cancel()
 
         # Close bot connection
         await super().close()
+
+        # Close database connection after the bot is closed, so running commands can still finish their queries
+        if self.db:
+            await self.db.close()
 
         self.logger.info("Bot shutdown complete")
 
@@ -423,23 +619,27 @@ class DiscordBot(commands.Bot):
 
         await super().start(token, *args, **kwargs)
 
+    async def _runner(self, token: str | None) -> None:
+        """Start the bot and make sure it's closed afterwards."""
+        async with self:
+            await self.start(token)
+
     def run_with_asyncio(self, token: str | None = None) -> None:
         """
-        Run the bot using asyncio.run().
+        Run the bot using asyncio.run(), always with the default asyncio event loop.
 
         This method creates a new asyncio event loop and runs the start() method
         inside it. It handles KeyboardInterrupt and logs fatal errors.
 
         Use this method if:
-        - You want to run the bot synchronously but need a fresh event loop.
+        - You don't want uvloop to be used, even when it's installed.
         - You want specific error handling wrapper around the start process provided here.
-        - You are not using the standard discord.py run() implementation.
 
         Args:
             token: Discord bot token (uses config if not provided)
         """
         try:
-            asyncio.run(self.start(token))
+            asyncio.run(self._runner(token))
         except KeyboardInterrupt:
             self.logger.info("Received keyboard interrupt")
         except Exception as e:
@@ -449,26 +649,36 @@ class DiscordBot(commands.Bot):
 
     def run(self, token: str | None = None, *args: Any, **kwargs: Any) -> None:
         """
-        Run the bot using the standard discord.py run method.
+        Run the bot, blocking until it's stopped.
 
         This is the RECOMMENDED way to start the bot for most users.
-        It handles the event loop, signal handling, and cleanup automatically.
+        It handles the event loop, Ctrl+C, and cleanup automatically, and uses
+        uvloop (a faster event loop) when it's installed and USE_UVLOOP is enabled.
 
         Use this method if:
         - You are starting the bot as a standalone application.
         - You don't need to manage the event loop yourself.
-        - You want the standard, robust behavior provided by the library.
 
         Args:
             token: Discord bot token (uses config if not provided)
-            *args: Additional arguments passed to super().run()
-            **kwargs: Additional keyword arguments passed to super().run()
+            *args: Additional arguments passed to super().run() when uvloop isn't used
+            **kwargs: Additional keyword arguments passed to super().run() when uvloop isn't used
         """
         token = token or self.config.discord_token
         if not token:
             raise ValueError("No Discord token found in config or arguments.")
 
-        super().run(token, *args, **kwargs)
+        if uvloop is None or not self.config.use_uvloop:
+            # log_handler=None: logging is already configured, otherwise discord.py adds a second handler
+            kwargs.setdefault("log_handler", None)
+            super().run(token, *args, **kwargs)
+            return
+
+        try:
+            uvloop.run(self._runner(token))
+        except KeyboardInterrupt:
+            # Same behaviour as discord.py's run(): exit quietly on Ctrl+C
+            pass
 
     @property
     def uptime(self) -> float | None:

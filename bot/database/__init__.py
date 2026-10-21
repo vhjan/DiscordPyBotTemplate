@@ -6,6 +6,6 @@ GitHub: https://github.com/jvherck
 """
 
 from bot.database.manager import DatabaseManager
-from bot.database.models import Base, CommandLog, GuildConfig
+from bot.database.models import Base, CommandLog, ErrorLog, GuildConfig, UserData
 
-__all__ = ["DatabaseManager", "Base", "CommandLog", "GuildConfig"]
+__all__ = ["DatabaseManager", "Base", "CommandLog", "ErrorLog", "GuildConfig", "UserData"]

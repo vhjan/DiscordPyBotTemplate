@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Jan Van Herck
 # GitHub: https://github.com/jvherck
 
+# SQLite (default):  docker compose up -d
+# PostgreSQL:        set DATABASE_TYPE=postgresql in .env, then: docker compose --profile postgres up -d
+
 name: DiscordBot
 
 services:
@@ -14,13 +17,14 @@ services:
       - .env
     environment:
       - ENVIRONMENT=production
-      - DATABASE_TYPE=${DATABASE_TYPE:-sqlite}
-      - DATABASE_URL=${DATABASE_URL:-sqlite:///data/bot.db}
+      - HEALTHCHECK_FILE=/tmp/bot-healthy # Used by the HEALTHCHECK in the Dockerfile
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data
     depends_on:
-      - postgres
+      postgres:
+        condition: service_healthy
+        required: false # Only waits for postgres when its profile is enabled
     networks:
       - bot-network
     logging:
@@ -29,11 +33,12 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # PostgreSQL database (optional, comment out if using SQLite)
+  # PostgreSQL database (optional, enable with --profile postgres)
   postgres:
     image: postgres:17-alpine
     container_name: discord-bot-postgres
     restart: unless-stopped
+    profiles: [ "postgres" ]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-botuser}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secure_password}
@@ -41,11 +46,12 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      # Only reachable from this machine, remove the port mapping entirely if you don't need it
+      - "127.0.0.1:5432:5432"
     networks:
       - bot-network
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-botuser}" ]
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-botuser} -d ${POSTGRES_DB:-discord_bot}" ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -61,11 +67,12 @@ services:
   #   image: dpage/pgadmin4:latest
   #   container_name: discord-bot-pgadmin
   #   restart: unless-stopped
+  #   profiles: [ "postgres" ]
   #   environment:
   #     PGADMIN_DEFAULT_EMAIL: admin@example.com
   #     PGADMIN_DEFAULT_PASSWORD: admin
   #   ports:
-  #     - "5050:80"
+  #     - "127.0.0.1:5050:80"
   #   networks:
   #     - bot-network
   #   depends_on:

@@ -1,22 +1,25 @@
 # Discord.py Bot Template
 
-A modern, production-ready Discord bot boilerplate built with Python 3.11+ and discord.py 2.6.4. Use this as your
+A modern, production-ready Discord bot boilerplate built with Python 3.11+ and discord.py 2.7.1. Use this as your
 starting point to build scalable, maintainable Discord bots with clean architecture and modern best practices.
 
 ## Features
 
 ✨ **Core Features**
 
-- 🤖 Built with discord.py 2.6.4
+- 🤖 Built with discord.py 2.7.1
 - 🐍 Python 3.11+ support (tested up to 3.14)
 - ⚙️ Type-safe configuration management with Pydantic
-- 🎨 Beautiful colored console logging with file rotation
-- 📊 SQLAlchemy 2.0 with async support (SQLite & PostgreSQL)
+- 🎨 Beautiful colored console logging with file rotation (bot and discord.py logs)
+- 📊 SQLAlchemy 2 with async support (SQLite & PostgreSQL)
+- 🗃️ Database migrations with Alembic
 - 🔄 Automatic cog/extension loading system
-- 🛡️ Comprehensive error handling and logging
-- 📝 Command usage tracking
-- 🎭 Customizable bot presence and status
-- 🔧 Guild-specific configuration support
+- 🛡️ Comprehensive error handling and logging (prefix and slash commands)
+- 📝 Command usage tracking (prefix and slash commands)
+- 🚦 Global per-user rate limiting
+- 🎭 Customizable bot presence and status (including custom status and streaming)
+- 🔧 Guild-specific configuration support, with a cached per-server prefix
+- ⚡ uvloop event loop when available
 
 🚀 **Developer Experience**
 
@@ -26,9 +29,11 @@ starting point to build scalable, maintainable Discord bots with clean architect
 - 🎯 **Slash commands only** (modern Discord UI)
 - 🔌 Hot-reloadable extensions
 - 📊 Database health monitoring
-- 📚 Template cogs for slash commands and events
+- 📚 Template cogs for slash commands, events/tasks and UI components (Components v2, modals)
 - 🚫 Ignore specific cogs (IGNORED_COGS)
 - 📌 Simple versioning in `bot/__init__.py`
+- ✅ Test suite (pytest) and GitHub Actions CI
+- 🩺 Docker health check that detects a disconnected bot
 
 ## Project Structure
 
@@ -39,12 +44,15 @@ DiscordPyBotTemplate/
 │   │   ├── __init__.py
 │   │   ├── admin.py            # Admin slash commands (owner only)
 │   │   ├── general.py          # General slash commands
-│   │   ├── template_events.py  # Template for event listeners
-│   │   └── template_slash.py   # Template for slash commands
+│   │   ├── settings.py         # Per-server settings (prefix)
+│   │   ├── template_events.py  # Template for event listeners and background tasks
+│   │   ├── template_slash.py   # Template for slash commands
+│   │   └── template_ui.py      # Template for buttons, layouts and modals
 │   ├── core/
 │   │   ├── __init__.py
 │   │   ├── bot.py              # Main bot class
-│   │   └── config.py           # Configuration with Pydantic
+│   │   ├── config.py           # Configuration with Pydantic
+│   │   └── tree.py             # App command tree (rate limiting, error handling)
 │   ├── database/
 │   │   ├── __init__.py
 │   │   ├── manager.py          # Database operations
@@ -55,16 +63,23 @@ DiscordPyBotTemplate/
 │   └── __init__.py             # Package init + version management
 ├── data/                       # SQLite database (auto-created)
 ├── logs/                       # Log files (auto-created)
+├── migrations/                 # Alembic database migrations
+│   ├── versions/               # Migration scripts
+│   └── env.py                  # Alembic environment (reads the database URL from .env)
 ├── scripts/                    # Scripts to run for easy setup/management (`python scripts/script.py`)
+├── tests/                      # Tests (pytest)
+├── .github/workflows/ci.yml    # GitHub Actions: lint, type check and tests
 ├── .env.example                # Example configuration
 ├── .gitignore
+├── alembic.ini                 # Alembic configuration
 ├── docker-compose.yml
 ├── Dockerfile
 ├── LICENSE
 ├── main.py                     # Entry point
 ├── pyproject.toml              # Tool configuration (black, ruff, mypy)
 ├── README.md
-└── requirements.txt
+├── requirements.txt            # Bot dependencies
+└── requirements-dev.txt        # Development dependencies (tests, linters)
 ```
 
 ## Getting Started
@@ -100,6 +115,9 @@ DiscordPyBotTemplate/
 3. **Install dependencies**
    ```bash
    pip install -r requirements.txt
+
+   # Or, to also install the development tools (pytest, black, ruff, mypy)
+   pip install -r requirements-dev.txt
    ```
 
 4. **Configure environment variables**
@@ -110,6 +128,10 @@ DiscordPyBotTemplate/
    # Edit .env and add your Discord bot token
    # Minimum required: DISCORD_TOKEN
    ```
+
+   The bot uses the privileged **Server Members** and **Message Content** intents by default. Enable them in the
+   [Developer Portal](https://discord.com/developers/applications) under **Bot > Privileged Gateway Intents**, or
+   disable them in `.env` with `INTENT_MEMBERS=false` / `INTENT_MESSAGE_CONTENT=false`.
 
 5. **Run the bot**
    ```bash
@@ -133,10 +155,10 @@ DiscordPyBotTemplate/
 3. **Build and run with Docker Compose**
    ```bash
    # Start with SQLite (default)
-   docker compose up -d bot
-
-   # Or start with PostgreSQL
    docker compose up -d
+
+   # Or start with PostgreSQL (set DATABASE_TYPE=postgresql in .env first)
+   docker compose --profile postgres up -d
    ```
 
 4. **View logs**
@@ -164,22 +186,37 @@ DISCORD_TOKEN=your_bot_token_here
 #### Bot Settings
 
 ```env
-DISCORD_PREFIX=!                    # Command prefix (used for admin fallback commands)
+DISCORD_PREFIX=!                    # Default command prefix (servers can change it with /settings prefix)
+OWNER_IDS=                         # Comma-separated owner user IDs (empty = application owner/team)
 BOT_NAME=MyDiscordBot              # Bot name for logging
 ENVIRONMENT=development            # development, staging, production
-IGNORED_COGS=template_slash,template_events  # Comma-separated cogs to ignore on startup
+IGNORED_COGS=template_slash,template_events,template_ui  # Comma-separated cogs to ignore on startup
+USE_UVLOOP=true                    # Use the faster uvloop event loop when installed (not on Windows)
 ```
+
+#### Privileged Intents
+
+```env
+INTENT_MEMBERS=true                # Member events and cache
+INTENT_MESSAGE_CONTENT=true        # Required for prefix commands
+INTENT_PRESENCES=false             # Member statuses/activities
+```
+
+These must also be enabled in the Discord Developer Portal, otherwise the bot exits with an error on startup.
 
 > **Note:** Version is managed in `bot/__init__.py` - no need to set it in `.env`
 
 #### Database Settings
 
 ```env
-# SQLite (default)
+# SQLite (default), stored in data/bot.db when DATABASE_URL is empty
 DATABASE_TYPE=sqlite
-DATABASE_URL=sqlite:///data/bot.db
+DATABASE_URL=
 
-# PostgreSQL (uncomment to use)
+# Run Alembic migrations on startup instead of only creating missing tables
+DATABASE_MIGRATIONS=false
+
+# PostgreSQL (uncomment to use). The URL is built from these, unless DATABASE_URL is a postgresql URL
 # DATABASE_TYPE=postgresql
 # POSTGRES_USER=botuser
 # POSTGRES_PASSWORD=secure_password
@@ -209,10 +246,20 @@ ENABLE_PRESENCE_UPDATE=true        # Update bot presence/status
 #### Bot Presence
 
 ```env
-PRESENCE_TYPE=playing              # playing, watching, listening, streaming
+PRESENCE_TYPE=playing              # playing, watching, listening, streaming, competing, custom
 PRESENCE_TEXT=with commands | !help
 PRESENCE_STATUS=online             # online, idle, dnd, invisible
+PRESENCE_URL=                      # Twitch/YouTube URL, required for streaming
 ```
+
+#### Rate Limiting
+
+```env
+MAX_COMMANDS_PER_MINUTE=20         # Per user, across all slash and prefix commands (0 = unlimited)
+```
+
+For per-command cooldowns, use `@app_commands.checks.cooldown(...)` (slash) or `@commands.cooldown(...)` (prefix).
+See `/slow` in `template_slash.py`.
 
 See `.env.example` for all available configuration options.
 
@@ -321,19 +368,31 @@ Create new cogs in the `bot/cogs/` directory. They will be automatically loaded 
 
 #### Template Cogs
 
-The template includes two example cogs (ignored by default in `.env`):
+The template includes three example cogs (ignored by default in `.env`):
 
 1. **`template_slash.py`** - Shows how to create slash commands
     - Simple slash commands
-    - Commands with parameters and choices
+    - Commands with parameters, choices, `Range` and autocomplete
     - Command groups (subcommands)
+    - Per-command cooldowns
+    - Context menus (right-click a user or message > Apps)
+    - User-installable commands that work in DMs and any server (`/hello`)
+    - Timestamp options, new in discord.py 2.7 (`/timestamp`)
+    - Hybrid commands that work as both `/echo` and `!echo`
     - Embed creation
 
-2. **`template_events.py`** - Shows how to handle Discord events
+2. **`template_events.py`** - Shows how to handle Discord events and run background tasks
     - Message events (`on_message`, `on_message_edit`, `on_message_delete`)
     - Member events (`on_member_join`, `on_member_remove`)
     - Reaction events (`on_reaction_add`, `on_raw_reaction_add`)
     - Voice state events (`on_voice_state_update`)
+    - Background tasks with `discord.ext.tasks` (every N minutes, and daily at a fixed time)
+
+3. **`template_ui.py`** - Shows how to use UI components (`/ui ...`)
+    - `/ui buttons` - Buttons and a select menu, restricted to the user who ran the command, disabled on timeout
+    - `/ui persistent` - A button that keeps working after the bot restarts (`DynamicItem`)
+    - `/ui layout` - A Components v2 layout (`LayoutView` with `Container`, `Section`, `Thumbnail`, `MediaGallery`)
+    - `/ui form` - A modal with text inputs, a radio group, a checkbox group and a checkbox (discord.py 2.7)
 
 To use these templates:
 
@@ -433,16 +492,26 @@ await bot.db.create(user)
 
 # Update user data
 user.experience += 50
-await bot.db.update(user)
+await bot.db.update(user)  # Inserts the record if it doesn't exist yet
+
+# Multiple operations in one transaction (rolled back if an exception is raised)
+async with bot.db.session() as session:
+    session.add(UserData(user_id=1, username="a"))
+    session.add(UserData(user_id=2, username="b"))
+
+# Raw SQL (always pass values as parameters)
+rows = await bot.db.execute_raw("SELECT * FROM user_data WHERE level > :level", {"level": 5})
 ```
 
 #### Creating Custom Models
 
+Add your models to `bot/database/models.py` (or import them there, so Alembic can find them):
+
 ```python
 from datetime import datetime
-from sqlalchemy import BigInteger, String
+from sqlalchemy import BigInteger, DateTime, String
 from sqlalchemy.orm import Mapped, mapped_column
-from bot.database.models import Base
+from bot.database.models import Base, utcnow
 
 
 class MyModel(Base):
@@ -453,22 +522,52 @@ class MyModel(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger)
     data: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 ```
+
+#### Database Migrations (Alembic)
+
+By default, the bot creates missing tables on startup (`create_all`). That's convenient while developing, but it never
+changes tables that already exist: if you add a column to a model, existing databases won't get it.
+
+[Alembic](https://alembic.sqlalchemy.org/) solves this with versioned migration scripts in `migrations/versions/`:
+
+```bash
+# 1. Change your models, then generate a migration (compares your models with the database)
+alembic revision --autogenerate -m "add level column"
+
+# 2. Check the generated file in migrations/versions/, then apply it
+alembic upgrade head
+
+# Undo the last migration
+alembic downgrade -1
+```
+
+Alembic reads the database URL from your `.env`, just like the bot. Set `DATABASE_MIGRATIONS=true` to let the bot
+run `alembic upgrade head` automatically on startup instead of `create_all` (recommended in production).
+
+> **Existing database?** If your tables were created by `create_all` before, mark the database as up to date once with
+> `alembic stamp head`, then use migrations from then on.
 
 ### Built-in Commands
 
 #### Admin Commands (Owner Only)
 
-Most admin commands are slash commands, but some have prefix-based fallbacks (using `!`) for troubleshooting:
+Admin commands are grouped under `/admin` and are only visible to server administrators (only the bot owner can
+use them). Some have prefix-based fallbacks (using `!`) for troubleshooting:
 
-- `/sync` (or `!sync`) - Sync slash commands (with options for global, current guild, copy, or clear)
-- `/reload <extension>` - Reload a cog
-- `/load <extension>` - Load a cog
-- `/unload <extension>` - Unload a cog
-- `/cogs` - List all loaded cogs
-- `/shutdown` - Shut down the bot
-- `/dbhealth` (or `!dbhealth`) - Check database health
+- `/admin sync` (or `!sync [global|current|copy|clear]`) - Sync slash commands
+- `/admin reload <extension>` - Reload a cog (with autocomplete)
+- `/admin load <extension>` - Load a cog
+- `/admin unload <extension>` - Unload a cog
+- `/admin cogs` - List all loaded cogs
+- `/admin shutdown` - Shut down the bot
+- `/admin dbhealth` (or `!dbhealth`) - Check database health
+
+#### Settings Commands (Manage Server permission)
+
+- `/settings prefix [prefix]` - Show or change the prefix for text commands in this server
+- `/settings reset-prefix` - Reset the prefix to `DISCORD_PREFIX`
 
 #### General Commands (All Users)
 
@@ -493,12 +592,23 @@ ruff check bot/
 mypy bot/
 ```
 
+### Testing
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests run without connecting to Discord: they check the configuration, the database manager, the migrations, and
+that all cogs load and produce valid slash command definitions. The same checks (plus black, ruff and mypy) run on
+every push and pull request with GitHub Actions (`.github/workflows/ci.yml`).
+
 ### Hot Reloading
 
-While the bot is running, you can reload cogs without restarting using the `/reload` slash command in Discord:
+While the bot is running, you can reload cogs without restarting using the `/admin reload` slash command in Discord:
 
 ```
-/reload general  # Reloads the general cog
+/admin reload general  # Reloads the general cog
 ```
 
 ## Docker Deployment
@@ -512,8 +622,11 @@ docker build -t discord-bot:latest .
 ### Using Docker Compose
 
 ```bash
-# Start all services
+# Start the bot (SQLite)
 docker compose up -d
+
+# Start the bot with PostgreSQL
+docker compose --profile postgres up -d
 
 # View logs
 docker compose logs -f bot
@@ -532,10 +645,12 @@ docker compose up -d --build
 
 1. Use PostgreSQL instead of SQLite for better performance
 2. Set `ENVIRONMENT=production` in your `.env` file
-3. Use strong passwords for database credentials
-4. Enable log rotation to prevent disk space issues
-5. Use Docker secrets for sensitive data
-6. Back up your database regularly
+3. Set `DATABASE_MIGRATIONS=true` and use Alembic migrations for schema changes
+4. Use strong passwords for database credentials
+5. Enable log rotation to prevent disk space issues
+6. Use Docker secrets for sensitive data
+7. Back up your database regularly
+8. Check `docker ps`: the container is marked `unhealthy` when the bot loses its connection to Discord
 
 ## Troubleshooting
 
@@ -544,6 +659,7 @@ docker compose up -d --build
 **Bot not starting:**
 
 - Check that `DISCORD_TOKEN` is set correctly in `.env`
+- "Privileged intents" error: enable the intents in the Developer Portal, or disable them in `.env`
 - Verify Python version is 3.11 or higher
 - Check logs in the `logs/` directory
 
@@ -561,8 +677,9 @@ docker compose up -d --build
 
 **Slash commands not appearing:**
 
-- Run `!sync` to sync commands globally (takes up to 1 hour)
-- Use `!sync ~` for instant sync in current guild (for testing)
+- Run `!sync` to sync commands globally
+- Use `!sync copy` for an instant sync to the current guild (for testing), and `!sync clear` to remove them again
+- Or set `DEBUG_MODE=true` and `DEV_GUILD_ID` to sync to your test server on every startup
 - Verify bot has `applications.commands` scope
 
 ### Debug Mode

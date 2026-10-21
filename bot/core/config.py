@@ -7,16 +7,19 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
-from enum import Enum
-from pathlib import Path
+from enum import StrEnum
+from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings as PydanticBaseSettings, SettingsConfigDict
+from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic_settings import BaseSettings as PydanticBaseSettings
+from pydantic_settings import NoDecode, SettingsConfigDict
+from sqlalchemy.engine import URL
 
 from .. import __version__
 
 
-class Environment(str, Enum):
+class Environment(StrEnum):
     """Environment types."""
 
     DEVELOPMENT = "development"
@@ -24,7 +27,7 @@ class Environment(str, Enum):
     PRODUCTION = "production"
 
 
-class LogLevel(str, Enum):
+class LogLevel(StrEnum):
     """Logging levels."""
 
     DEBUG = "DEBUG"
@@ -34,16 +37,18 @@ class LogLevel(str, Enum):
     CRITICAL = "CRITICAL"
 
 
-class PresenceType(str, Enum):
+class PresenceType(StrEnum):
     """Bot presence types."""
 
     PLAYING = "playing"
     WATCHING = "watching"
     LISTENING = "listening"
     STREAMING = "streaming"
+    COMPETING = "competing"
+    CUSTOM = "custom"  # Shows PRESENCE_TEXT as a custom status, without a "Playing"/"Watching" prefix
 
 
-class PresenceStatus(str, Enum):
+class PresenceStatus(StrEnum):
     """Bot status types."""
 
     ONLINE = "online"
@@ -52,19 +57,23 @@ class PresenceStatus(str, Enum):
     INVISIBLE = "invisible"
 
 
-class DatabaseType(str, Enum):
+class DatabaseType(StrEnum):
     """Database types."""
 
     SQLITE = "sqlite"
     POSTGRESQL = "postgresql"
 
 
+DEFAULT_SQLITE_URL = "sqlite+aiosqlite:///data/bot.db"
+
+
 class BaseSettings(PydanticBaseSettings):
     @field_validator("*", mode="before")
     @classmethod
-    def empty_str_to_none(cls, v):
-        if v == "":
-            return None
+    def empty_str_to_default(cls, v, info: ValidationInfo):
+        """Treat empty values in .env (e.g. `DEV_GUILD_ID=`) as "not set" and fall back to the field default."""
+        if v == "" and info.field_name:
+            return cls.model_fields[info.field_name].get_default(call_default_factory=True)
         return v
 
 
@@ -81,16 +90,34 @@ class BotConfig(BaseSettings):
     # Discord Configuration
     discord_token: str | None = Field(default=None, description="Discord bot token")
     discord_prefix: str = Field(default="!", description="Command prefix")
+    # NoDecode: parse the comma-separated value ourselves instead of expecting JSON
+    owner_ids: Annotated[set[int], NoDecode] = Field(
+        default_factory=set,
+        description="Comma-separated user IDs allowed to use owner commands (defaults to the application owner/team)",
+    )
 
     # Bot Settings
     bot_name: str = Field(default="MyDiscordBot", description="Bot name")
     bot_version: str = Field(default=__version__, description="Bot version")
     environment: Environment = Field(default=Environment.DEVELOPMENT, description="Environment")
     ignored_cogs: str = Field(default="", description="Comma-separated list of cogs to ignore")
+    use_uvloop: bool = Field(default=True, description="Use uvloop as event loop when installed (not on Windows)")
+
+    # Privileged Intents (must also be enabled in the Discord Developer Portal)
+    intent_members: bool = Field(default=True, description="Enable the privileged members intent")
+    intent_message_content: bool = Field(default=True, description="Enable the privileged message content intent")
+    intent_presences: bool = Field(default=False, description="Enable the privileged presences intent")
 
     # Database Configuration
     database_type: DatabaseType = Field(default=DatabaseType.SQLITE, description="Database type")
-    database_url: str = Field(default="sqlite+aiosqlite:///data/bot.db", description="Database connection URL")
+    database_url: str | None = Field(
+        default=None,
+        description="Database connection URL (built from POSTGRES_* or defaulting to SQLite when not set)",
+    )
+    database_migrations: bool = Field(
+        default=False,
+        description="Run Alembic migrations on startup instead of creating missing tables with create_all",
+    )
 
     # PostgreSQL specific
     postgres_user: str | None = Field(default=None, description="PostgreSQL username")
@@ -115,49 +142,72 @@ class BotConfig(BaseSettings):
     presence_type: PresenceType = Field(default=PresenceType.PLAYING, description="Bot activity type")
     presence_text: str = Field(default="with commands | !help", description="Bot activity text")
     presence_status: PresenceStatus = Field(default=PresenceStatus.ONLINE, description="Bot status")
+    presence_url: str | None = Field(default=None, description="Twitch/YouTube URL, required for streaming presence")
 
     # Development Settings
     debug_mode: bool = Field(default=False, description="Enable debug mode")
     dev_guild_id: int | None = Field(default=None, description="Development guild ID")
 
     # Rate Limiting
-    command_cooldown: int = Field(default=3, description="Command cooldown in seconds")
-    max_commands_per_minute: int = Field(default=20, description="Max commands per minute per user")
+    max_commands_per_minute: int = Field(
+        default=20, ge=0, description="Max commands per minute per user, across all commands (0 = unlimited)"
+    )
+
+    # Health Check
+    healthcheck_file: str | None = Field(
+        default=None, description="File the bot touches periodically while connected (used by Docker HEALTHCHECK)"
+    )
 
     # Timezone
-    timezone: str = Field(default="UTC", description="Bot timezone")
+    timezone: str = Field(default="UTC", description="Bot timezone (IANA name, e.g. Europe/Brussels)")
 
-    @field_validator("database_url", mode="before")
+    @field_validator("owner_ids", mode="before")
     @classmethod
-    def build_database_url(cls, v: str, info) -> str:
-        """Build PostgreSQL URL if using PostgreSQL or fix SQLite URL."""
-        data = info.data
-        if data.get("database_type") == DatabaseType.POSTGRESQL:
-            if all(
-                [
-                    data.get("postgres_user"),
-                    data.get("postgres_password"),
-                    data.get("postgres_db"),
-                    data.get("postgres_host"),
-                ]
-            ):
-                return (
-                    f"postgresql+asyncpg://{data['postgres_user']}:"
-                    f"{data['postgres_password']}@{data['postgres_host']}:"
-                    f"{data.get('postgres_port', 5432)}/{data['postgres_db']}"
-                )
-        elif data.get("database_type") == DatabaseType.SQLITE:
-            if v and v.startswith("sqlite://") and not v.startswith("sqlite+aiosqlite://"):
-                return v.replace("sqlite://", "sqlite+aiosqlite://", 1)
+    def parse_owner_ids(cls, v):
+        """Allow `OWNER_IDS=123,456` in addition to JSON lists."""
+        if isinstance(v, str):
+            return {int(part) for part in v.split(",") if part.strip()}
+        if isinstance(v, int):
+            return {v}
         return v
 
-    @field_validator("log_file_path", mode="before")
+    @field_validator("timezone")
     @classmethod
-    def ensure_log_directory(cls, v: str) -> str:
-        """Ensure log directory exists."""
-        log_path = Path(v)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
+    def validate_timezone(cls, v: str) -> str:
+        """Make sure the timezone is a valid IANA timezone name."""
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ValueError(f"Unknown timezone: {v!r}") from e
         return v
+
+    @model_validator(mode="after")
+    def build_database_url(self) -> BotConfig:
+        """Build the PostgreSQL URL from POSTGRES_* settings, or normalize the SQLite URL to use aiosqlite."""
+        if self.database_type == DatabaseType.POSTGRESQL:
+            if not self.database_url or not self.database_url.startswith("postgresql"):
+                if not all([self.postgres_user, self.postgres_password, self.postgres_db]):
+                    raise ValueError(
+                        "DATABASE_TYPE=postgresql requires either a postgresql DATABASE_URL or "
+                        "POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB"
+                    )
+                # URL.create escapes special characters in the password
+                self.database_url = URL.create(
+                    "postgresql+asyncpg",
+                    username=self.postgres_user,
+                    password=self.postgres_password,
+                    host=self.postgres_host,
+                    port=self.postgres_port,
+                    database=self.postgres_db,
+                ).render_as_string(hide_password=False)
+            elif self.database_url.startswith("postgresql://"):
+                self.database_url = self.database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        else:
+            if not self.database_url or not self.database_url.startswith("sqlite"):
+                self.database_url = DEFAULT_SQLITE_URL
+            elif self.database_url.startswith("sqlite://"):
+                self.database_url = self.database_url.replace("sqlite://", "sqlite+aiosqlite://", 1)
+        return self
 
     @property
     def is_production(self) -> bool:
@@ -174,6 +224,11 @@ class BotConfig(BaseSettings):
         """Check if running in staging."""
         return self.environment == Environment.STAGING
 
+    @property
+    def tzinfo(self) -> ZoneInfo:
+        """The configured timezone as a tzinfo object, e.g. for `datetime.now(config.tzinfo)`."""
+        return ZoneInfo(self.timezone)
+
     def get_ignored_cogs_list(self) -> list[str]:
         """
         Get list of cogs to ignore on startup.
@@ -189,16 +244,16 @@ class BotConfig(BaseSettings):
         """Get Discord intents configuration."""
         return {
             "guilds": True,
-            "members": True,
-            "bans": True,
-            "emojis": True,
+            "members": self.intent_members,  # Privileged
+            "moderation": True,  # Bans and audit log events
+            "expressions": True,  # Emojis, stickers and soundboard sounds
             "integrations": True,
             "webhooks": True,
             "invites": True,
             "voice_states": True,
-            "presences": False,  # Requires verification for bots in 100+ servers
+            "presences": self.intent_presences,  # Privileged
             "messages": True,
             "reactions": True,
             "typing": False,
-            "message_content": True,  # Required for prefix commands
+            "message_content": self.intent_message_content,  # Privileged, required for prefix commands
         }

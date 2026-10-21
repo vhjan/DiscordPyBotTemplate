@@ -7,7 +7,7 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import discord
 from discord import app_commands
@@ -16,8 +16,15 @@ from discord.ext import commands
 if TYPE_CHECKING:
     from bot.core.bot import DiscordBot
 
+SyncSpec = Literal["global", "current", "copy", "clear"]
 
-class Admin(commands.Cog):
+
+# GroupCog: all slash commands below become subcommands of /admin.
+# default_permissions hides the group for members without Administrator (server admins can change this
+# under Server Settings > Integrations), the owner check in interaction_check is what actually protects it.
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+class Admin(commands.GroupCog, group_name="admin", group_description="Bot owner commands"):
     """Administrative commands."""
 
     def __init__(self, bot: DiscordBot):
@@ -28,6 +35,7 @@ class Admin(commands.Cog):
             bot: The bot instance
         """
         self.bot = bot
+        super().__init__()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         """
@@ -41,43 +49,51 @@ class Admin(commands.Cog):
         """
         return await self.bot.is_owner(interaction.user)
 
+    async def _sync(self, guild: discord.Guild | None, spec: SyncSpec) -> str:
+        """
+        Sync slash commands.
+
+        Args:
+            guild: The guild the command was used in
+            spec: global (default), current, copy, or clear
+
+        Returns:
+            Message describing the result
+        """
+        if spec == "global":
+            synced = await self.bot.tree.sync()
+            return f"✅ Synced {len(synced)} commands globally"
+
+        if guild is None:
+            return "❌ This sync option can only be used in a server"
+
+        if spec == "current":
+            synced = await self.bot.tree.sync(guild=guild)
+            return f"✅ Synced {len(synced)} commands to current guild"
+        if spec == "copy":
+            self.bot.tree.copy_global_to(guild=guild)
+            synced = await self.bot.tree.sync(guild=guild)
+            return f"✅ Copied and synced {len(synced)} commands to current guild"
+
+        self.bot.tree.clear_commands(guild=guild)
+        await self.bot.tree.sync(guild=guild)
+        return "✅ Cleared commands from current guild"
+
     @commands.command(name="sync", hidden=True)
     @commands.is_owner()
-    async def sync_prefix(self, ctx: commands.Context, spec: str | None = None) -> None:
+    async def sync_prefix(self, ctx: commands.Context, spec: SyncSpec = "global") -> None:
         """
         Sync slash commands (Prefix version).
         Usage: !sync [global|current|copy|clear]
         """
-        await ctx.typing()
-
-        if spec == "current":
-            synced = await self.bot.tree.sync(guild=ctx.guild)
-            await ctx.reply(f"✅ Synced {len(synced)} commands to current guild")
-        elif spec == "copy":
-            self.bot.tree.copy_global_to(guild=ctx.guild)
-            synced = await self.bot.tree.sync(guild=ctx.guild)
-            await ctx.reply(f"✅ Copied and synced {len(synced)} commands to current guild")
-        elif spec == "clear":
-            self.bot.tree.clear_commands(guild=ctx.guild)
-            await self.bot.tree.sync(guild=ctx.guild)
-            await ctx.reply("✅ Cleared commands from current guild")
-        else:
-            synced = await self.bot.tree.sync()
-            await ctx.reply(f"✅ Synced {len(synced)} commands globally")
+        async with ctx.typing():
+            await ctx.reply(await self._sync(ctx.guild, spec))
 
     @commands.command(name="dbhealth", hidden=True)
     @commands.is_owner()
     async def dbhealth_prefix(self, ctx: commands.Context) -> None:
         """Check database connection health (Prefix version)."""
-        if not self.bot.db:
-            await ctx.reply("❌ Database not initialized")
-            return
-
-        is_healthy = await self.bot.db.health_check()
-        if is_healthy:
-            await ctx.reply("✅ Database connection is healthy")
-        else:
-            await ctx.reply("❌ Database connection is unhealthy")
+        await ctx.reply(await self._database_health())
 
     @app_commands.command(name="sync", description="Sync slash commands")
     @app_commands.describe(spec="Sync specification: global (default), current, copy, or clear")
@@ -101,33 +117,43 @@ class Admin(commands.Cog):
             spec: Sync specification choice
         """
         await interaction.response.defer(ephemeral=True)
+        await interaction.followup.send(await self._sync(interaction.guild, spec.value if spec else "global"))
 
-        spec_value = spec.value if spec else "global"
+    async def _loaded_extension_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest loaded extensions."""
+        names = sorted(name.removeprefix("bot.cogs.") for name in self.bot.extensions)
+        return [app_commands.Choice(name=name, value=name) for name in names if current.lower() in name.lower()][:25]
 
-        if spec_value == "current":
-            # Sync current guild
-            synced = await self.bot.tree.sync(guild=interaction.guild)
-            await interaction.followup.send(f"✅ Synced {len(synced)} commands to current guild")
+    async def _unloaded_extension_autocomplete(
+        self, interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        """Suggest extensions in the cogs folder that aren't loaded."""
+        names = [name for name in self.bot.available_extensions() if f"bot.cogs.{name}" not in self.bot.extensions]
+        return [app_commands.Choice(name=name, value=name) for name in names if current.lower() in name.lower()][:25]
 
-        elif spec_value == "copy":
-            # Copy global to current guild
-            self.bot.tree.copy_global_to(guild=interaction.guild)
-            synced = await self.bot.tree.sync(guild=interaction.guild)
-            await interaction.followup.send(f"✅ Copied and synced {len(synced)} commands to current guild")
+    async def _manage_extension(self, interaction: discord.Interaction, action: str, extension: str) -> None:
+        """Load, reload or unload an extension and report the result."""
+        method = {
+            "load": self.bot.load_extension,
+            "reload": self.bot.reload_extension,
+            "unload": self.bot.unload_extension,
+        }[action]
 
-        elif spec_value == "clear":
-            # Clear current guild and sync
-            self.bot.tree.clear_commands(guild=interaction.guild)
-            await self.bot.tree.sync(guild=interaction.guild)
-            await interaction.followup.send("✅ Cleared commands from current guild")
+        try:
+            await method(f"bot.cogs.{extension}")
+        except commands.ExtensionError as e:
+            await interaction.response.send_message(f"❌ Failed to {action} extension: {e}", ephemeral=True)
+            self.bot.logger.error(f"Failed to {action} extension {extension}: {e}")
+            return
 
-        else:
-            # Global sync
-            synced = await self.bot.tree.sync()
-            await interaction.followup.send(f"✅ Synced {len(synced)} commands globally")
+        await interaction.response.send_message(f"✅ {action.capitalize()}ed extension: {extension}", ephemeral=True)
+        self.bot.logger.info(f"{action.capitalize()}ed extension: {extension}")
 
     @app_commands.command(name="reload", description="Reload a cog/extension")
     @app_commands.describe(extension="Name of the extension to reload")
+    @app_commands.autocomplete(extension=_loaded_extension_autocomplete)
     async def reload_extension(self, interaction: discord.Interaction, extension: str) -> None:
         """
         Reload a cog/extension.
@@ -135,16 +161,11 @@ class Admin(commands.Cog):
         Args:
             extension: Name of the extension to reload
         """
-        try:
-            await self.bot.reload_extension(f"bot.cogs.{extension}")
-            await interaction.response.send_message(f"✅ Reloaded extension: {extension}", ephemeral=True)
-            self.bot.logger.info(f"Reloaded extension: {extension}")
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Failed to reload extension: {e}", ephemeral=True)
-            self.bot.logger.error(f"Failed to reload extension {extension}: {e}")
+        await self._manage_extension(interaction, "reload", extension)
 
     @app_commands.command(name="load", description="Load a cog/extension")
     @app_commands.describe(extension="Name of the extension to load")
+    @app_commands.autocomplete(extension=_unloaded_extension_autocomplete)
     async def load_extension(self, interaction: discord.Interaction, extension: str) -> None:
         """
         Load a cog/extension.
@@ -152,16 +173,11 @@ class Admin(commands.Cog):
         Args:
             extension: Name of the extension to load
         """
-        try:
-            await self.bot.load_extension(f"bot.cogs.{extension}")
-            await interaction.response.send_message(f"✅ Loaded extension: {extension}", ephemeral=True)
-            self.bot.logger.info(f"Loaded extension: {extension}")
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Failed to load extension: {e}", ephemeral=True)
-            self.bot.logger.error(f"Failed to load extension {extension}: {e}")
+        await self._manage_extension(interaction, "load", extension)
 
     @app_commands.command(name="unload", description="Unload a cog/extension")
     @app_commands.describe(extension="Name of the extension to unload")
+    @app_commands.autocomplete(extension=_loaded_extension_autocomplete)
     async def unload_extension(self, interaction: discord.Interaction, extension: str) -> None:
         """
         Unload a cog/extension.
@@ -169,13 +185,7 @@ class Admin(commands.Cog):
         Args:
             extension: Name of the extension to unload
         """
-        try:
-            await self.bot.unload_extension(f"bot.cogs.{extension}")
-            await interaction.response.send_message(f"✅ Unloaded extension: {extension}", ephemeral=True)
-            self.bot.logger.info(f"Unloaded extension: {extension}")
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Failed to unload extension: {e}", ephemeral=True)
-            self.bot.logger.error(f"Failed to unload extension {extension}: {e}")
+        await self._manage_extension(interaction, "unload", extension)
 
     @app_commands.command(name="cogs", description="List all loaded cogs")
     async def list_cogs(self, interaction: discord.Interaction) -> None:
@@ -203,15 +213,15 @@ class Admin(commands.Cog):
     @app_commands.command(name="dbhealth", description="Check database connection health")
     async def database_health(self, interaction: discord.Interaction) -> None:
         """Check database connection health."""
-        if not self.bot.db:
-            await interaction.response.send_message("❌ Database not initialized", ephemeral=True)
-            return
+        await interaction.response.send_message(await self._database_health(), ephemeral=True)
 
-        is_healthy = await self.bot.db.health_check()
-        if is_healthy:
-            await interaction.response.send_message("✅ Database connection is healthy", ephemeral=True)
-        else:
-            await interaction.response.send_message("❌ Database connection is unhealthy", ephemeral=True)
+    async def _database_health(self) -> str:
+        """Check the database and return a status message."""
+        if not self.bot.db:
+            return "❌ Database not initialized"
+        if await self.bot.db.health_check():
+            return "✅ Database connection is healthy"
+        return "❌ Database connection is unhealthy"
 
 
 async def setup(bot: DiscordBot) -> None:

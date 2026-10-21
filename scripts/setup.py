@@ -15,7 +15,7 @@ def main():
     print("=" * 50)
 
     # Check Python version
-    if sys.version_info < (3, 11, 0):
+    if sys.version_info < (3, 11, 0):  # noqa: UP036 (this script may be run with an older Python)
         print("❌ Python 3.11 or higher is required!")
         print(f"   Current version: {sys.version}")
         sys.exit(1)
@@ -59,12 +59,13 @@ def main():
     except ImportError:
         print("❌ discord.py not installed")
         print("   Run: pip install -r requirements.txt")
+        print("   For development (tests, linters): pip install -r requirements-dev.txt")
 
     print("\n" + "=" * 50)
     print("✨ Setup complete!")
     print("\nNext steps:")
     print("1. Edit .env and add your DISCORD_TOKEN")
-    print("2. Install dependencies: pip install -r requirements.txt")
+    print("2. Install dependencies: pip install -r requirements.txt (or requirements-dev.txt for development)")
     print("3. Run the bot: python main.py")
     print("\n📚 For more information, see README.md")
 

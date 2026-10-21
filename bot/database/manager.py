@@ -8,10 +8,13 @@ GitHub: https://github.com/jvherck
 from __future__ import annotations
 
 import traceback
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import Connection, make_url, select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from bot.database.models import Base
 
@@ -20,6 +23,27 @@ if TYPE_CHECKING:
     from bot.utils.logger import BotLogger
 
 T = TypeVar("T", bound=Base)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
+
+
+def run_migrations(connection: Connection, revision: str = "head") -> None:
+    """
+    Upgrade the database to the given Alembic revision using an existing connection.
+
+    Args:
+        connection: Synchronous connection (use `AsyncConnection.run_sync`)
+        revision: Target revision (default: latest)
+    """
+    from alembic import command
+    from alembic.config import Config
+
+    alembic_config = Config(ALEMBIC_INI)
+    alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
+    # Picked up by migrations/env.py, so it reuses this connection instead of creating its own engine
+    alembic_config.attributes["connection"] = connection
+    command.upgrade(alembic_config, revision)
 
 
 class DatabaseManager:
@@ -35,29 +59,37 @@ class DatabaseManager:
         """
         self.config = config
         self.logger = logger
-        self.engine = None
+        self.engine: AsyncEngine | None = None
         self.session_factory: async_sessionmaker[AsyncSession] | None = None
 
     async def initialize(self) -> None:
-        """Initialize database connection and create tables."""
+        """Initialize database connection and create tables (or run migrations)."""
         try:
             self.logger.info(f"Initializing database: {self.config.database_type.value}")
 
+            url = make_url(self.config.database_url)
+            engine_kwargs: dict[str, Any] = {"echo": self.config.debug_mode, "pool_pre_ping": True}
+
+            if url.get_backend_name() == "sqlite":
+                # SQLite won't create missing folders for the database file
+                if url.database and url.database != ":memory:":
+                    Path(url.database).parent.mkdir(parents=True, exist_ok=True)
+            else:
+                engine_kwargs.update(pool_size=10, max_overflow=20)
+
             # Create async engine
-            self.engine = create_async_engine(
-                self.config.database_url,
-                echo=self.config.debug_mode,
-                pool_pre_ping=True,
-                pool_size=10,
-                max_overflow=20,
-            )
+            self.engine = create_async_engine(url, **engine_kwargs)
 
             # Create session factory
             self.session_factory = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
 
-            # Create all tables
             async with self.engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
+                if self.config.database_migrations:
+                    self.logger.info("Running database migrations...")
+                    await conn.run_sync(run_migrations)
+                else:
+                    # Only creates missing tables, it won't alter existing ones (use migrations for that)
+                    await conn.run_sync(Base.metadata.create_all)
 
             self.logger.info("Database initialized successfully")
 
@@ -85,6 +117,28 @@ class DatabaseManager:
         if not self.session_factory:
             raise RuntimeError("Database not initialized. Call initialize() first.")
         return self.session_factory()
+
+    @asynccontextmanager
+    async def session(self) -> AsyncIterator[AsyncSession]:
+        """
+        Open a session that commits when the block ends, or rolls back if an exception is raised.
+
+        Use this for multiple operations that should succeed or fail together:
+
+            async with bot.db.session() as session:
+                session.add(a)
+                session.add(b)
+
+        Yields:
+            AsyncSession for database operations
+        """
+        async with self.get_session() as session:
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
 
     async def get(self, model: type[T], id_value: Any, id_column: str = "id") -> T | None:
         """
@@ -121,16 +175,16 @@ class DatabaseManager:
 
     async def update(self, instance: T) -> T:
         """
-        Update an existing record.
+        Update a record, or insert it if no record with the same primary key exists yet.
 
         Args:
-            instance: Model instance to update
+            instance: Model instance to update (may come from another session)
 
         Returns:
             Updated model instance
         """
         async with self.get_session() as session:
-            session.add(instance)
+            instance = await session.merge(instance)
             await session.commit()
             await session.refresh(instance)
             return instance
@@ -143,7 +197,8 @@ class DatabaseManager:
             instance: Model instance to delete
         """
         async with self.get_session() as session:
-            await session.delete(instance)
+            # Merge first, the instance usually comes from another (closed) session
+            await session.delete(await session.merge(instance))
             await session.commit()
 
     async def get_all(self, model: type[T], limit: int | None = None) -> list[T]:
@@ -164,21 +219,25 @@ class DatabaseManager:
             result = await session.execute(stmt)
             return list(result.scalars().all())
 
-    async def execute_raw(self, query: str, params: dict | None = None) -> Any:
+    async def execute_raw(self, query: str, params: dict | None = None) -> list[Any]:
         """
         Execute a raw SQL query.
+
+        Always pass user input through `params` (e.g. `"... WHERE id = :id"`, `{"id": 1}`), never format it
+        into the query string.
 
         Args:
             query: SQL query string
             params: Optional query parameters
 
         Returns:
-            Query result
+            Returned rows (empty for statements that don't return rows)
         """
         async with self.get_session() as session:
-            result = await session.execute(query, params or {})
+            result = await session.execute(text(query), params or {})
+            rows = list(result.all()) if result.returns_rows else []
             await session.commit()
-            return result
+            return rows
 
     async def health_check(self) -> bool:
         """
