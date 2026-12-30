@@ -2,7 +2,7 @@
 Configuration management using Pydantic settings.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations

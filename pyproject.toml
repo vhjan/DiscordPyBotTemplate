@@ -2,7 +2,7 @@
 # Dependencies are managed via requirements.in, and locked in requirements.txt.
 
 # Copyright (c) 2026 Jan Van Herck
-# GitHub: https://github.com/jvherck
+# GitHub: https://github.com/vhjan
 
 [tool.black]
 line-length = 120

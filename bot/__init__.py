@@ -2,7 +2,7 @@
 Discord Bot Template.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 __version__ = "0.1.0"

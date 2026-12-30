@@ -2,7 +2,7 @@
 Tests that run commands with fake interactions, without connecting to Discord.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations

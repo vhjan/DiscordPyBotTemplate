@@ -8,7 +8,7 @@ This is a template file - copy and modify it to create your own slash command co
 To use this template, remove it from IGNORED_COGS in your .env file.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations

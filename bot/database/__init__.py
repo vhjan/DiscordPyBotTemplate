@@ -2,7 +2,7 @@
 Database management and models.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from bot.database.manager import DatabaseManager

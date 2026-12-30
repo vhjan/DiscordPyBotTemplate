@@ -105,7 +105,7 @@ DiscordPyBotTemplate/
 
 1. **Click "Use this template" on GitHub** or clone the repository
    ```bash
-   git clone https://github.com/jvherck/DiscordPyBotTemplate.git my-discord-bot
+   git clone https://github.com/vhjan/DiscordPyBotTemplate.git my-discord-bot
    cd my-discord-bot
    ```
 
@@ -784,11 +784,11 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 - **Documentation:** [discord.py docs](https://discordpy.readthedocs.io/)
 - **Discord.py Server:** [discord.gg/dpy](https://discord.gg/dpy)
-- **Issues:** [GitHub Issues](https://github.com/jvherck/DiscordPyBotTemplate/issues)
+- **Issues:** [GitHub Issues](https://github.com/vhjan/DiscordPyBotTemplate/issues)
 
 ## Credits
 
-Created by [Jan Van Herck](https://github.com/jvherck)
+Created by [Jan Van Herck](https://github.com/vhjan)
 
 Built with:
 

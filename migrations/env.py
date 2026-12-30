@@ -6,7 +6,7 @@ Migrations can run from the command line (`alembic upgrade head`) or on bot star
 (DATABASE_MIGRATIONS=true), in which case the bot passes its own connection.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 import asyncio

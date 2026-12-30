@@ -2,7 +2,7 @@
 Utility modules.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from bot.utils.logger import setup_logging

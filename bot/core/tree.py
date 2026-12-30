@@ -2,7 +2,7 @@
 Custom app command tree with global rate limiting and error handling.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations
