@@ -10,29 +10,31 @@ starting point to build scalable, maintainable Discord bots with clean architect
 - 🤖 Built with discord.py 2.7.1
 - 🐍 Python 3.11+ support (tested up to 3.14)
 - ⚙️ Type-safe configuration management with Pydantic
-- 🎨 Beautiful colored console logging with file rotation (bot and discord.py logs)
+- 🎨 Beautiful colored console logging with file rotation (bot, discord.py and all other libraries)
 - 📊 SQLAlchemy 2 with async support (SQLite & PostgreSQL)
 - 🗃️ Database migrations with Alembic
 - 🔄 Automatic cog/extension loading system
 - 🛡️ Comprehensive error handling and logging (prefix and slash commands)
-- 📝 Command usage tracking (prefix and slash commands)
+- 📝 Command usage tracking (prefix and slash commands), with automatic cleanup of old logs
 - 🚦 Global per-user rate limiting
 - 🎭 Customizable bot presence and status (including custom status and streaming)
 - 🔧 Guild-specific configuration support, with a cached per-server prefix
 - ⚡ uvloop event loop when available
+- 🛑 Clean shutdown on Ctrl+C, `docker stop` and `/admin shutdown`
 
 🚀 **Developer Experience**
 
 - 📦 Easy setup with Docker and docker-compose
 - 🔒 Environment-based configuration with .env
 - 📋 Type hints throughout the codebase
-- 🎯 **Slash commands only** (modern Discord UI)
+- 🎯 **Slash commands first** (modern Discord UI), prefix and hybrid commands also supported
 - 🔌 Hot-reloadable extensions
 - 📊 Database health monitoring
 - 📚 Template cogs for slash commands, events/tasks and UI components (Components v2, modals)
 - 🚫 Ignore specific cogs (IGNORED_COGS)
 - 📌 Simple versioning in `bot/__init__.py`
-- ✅ Test suite (pytest) and GitHub Actions CI
+- ✅ Test suite (pytest) and GitHub Actions CI (Python 3.11 - 3.14, SQLite, PostgreSQL and Docker)
+- 🧹 pre-commit hooks and Dependabot updates
 - 🩺 Docker health check that detects a disconnected bot
 
 ## Project Structure
@@ -68,9 +70,12 @@ DiscordPyBotTemplate/
 │   └── env.py                  # Alembic environment (reads the database URL from .env)
 ├── scripts/                    # Scripts to run for easy setup/management (`python scripts/script.py`)
 ├── tests/                      # Tests (pytest)
-├── .github/workflows/ci.yml    # GitHub Actions: lint, type check and tests
+├── .github/
+│   ├── workflows/ci.yml        # GitHub Actions: lint, type check, tests and Docker build
+│   └── dependabot.yml          # Monthly dependency updates
 ├── .env.example                # Example configuration
 ├── .gitignore
+├── .pre-commit-config.yaml     # Linters that run before every commit
 ├── alembic.ini                 # Alembic configuration
 ├── docker-compose.yml
 ├── Dockerfile
@@ -133,10 +138,20 @@ DiscordPyBotTemplate/
    [Developer Portal](https://discord.com/developers/applications) under **Bot > Privileged Gateway Intents**, or
    disable them in `.env` with `INTENT_MEMBERS=false` / `INTENT_MESSAGE_CONTENT=false`.
 
-5. **Run the bot**
+5. **Invite the bot to your server**
+
+   In the [Developer Portal](https://discord.com/developers/applications), open **OAuth2 > URL Generator**, select the
+   scopes `bot` and `applications.commands` and the permissions your bot needs, and open the generated URL.
+
+6. **Run the bot**
    ```bash
    python main.py
    ```
+
+7. **Sync the slash commands**
+
+   Discord only shows slash commands after you sync them. Send `!sync` in your server once (or `@YourBot sync`), and
+   again whenever you add, remove or change the options of a slash command. Restart Discord if they don't show up.
 
 #### Option 2: Docker Setup
 
@@ -170,6 +185,13 @@ DiscordPyBotTemplate/
    ```bash
    docker compose down
    ```
+
+The SQLite database and log files are stored in Docker volumes (`bot_data` and `bot_logs`), which are kept when you
+run `docker compose down`. **`docker compose down -v` deletes them.** To copy the database to the current folder:
+
+```bash
+docker compose cp bot:/app/data .
+```
 
 ## Configuration
 
@@ -216,14 +238,20 @@ DATABASE_URL=
 # Run Alembic migrations on startup instead of only creating missing tables
 DATABASE_MIGRATIONS=false
 
+# Delete command and error logs older than this many days (0 = keep forever)
+LOG_RETENTION_DAYS=90
+
 # PostgreSQL (uncomment to use). The URL is built from these, unless DATABASE_URL is a postgresql URL
 # DATABASE_TYPE=postgresql
 # POSTGRES_USER=botuser
 # POSTGRES_PASSWORD=secure_password
 # POSTGRES_DB=discord_bot
-# POSTGRES_HOST=postgres
+# POSTGRES_HOST=postgres            # Use localhost when running the bot without Docker
 # POSTGRES_PORT=5432
 ```
+
+`postgres://` and `postgresql://` URLs from hosting providers work as they are, including `?sslmode=require`.
+The bot refuses to start when `DATABASE_URL` doesn't match `DATABASE_TYPE`.
 
 #### Logging Settings
 
@@ -275,8 +303,7 @@ The following tools are pre-configured:
 
 - **Black (Formatter):**
     - Configured with a **line length of 120** (instead of the default 88) to accommodate modern screens and slightly
-      longer
-    - discord.py lines.
+      longer discord.py lines.
     - Targets Python 3.11+ syntax.
 
 > **JetBrains Integration:** If you use PyCharm, you can configure the IDE to use the Black binary (and this
@@ -299,7 +326,7 @@ The following tools are pre-configured:
       adding a string to a number) but will **not** force you to write type hints for every single function.
     - Includes `ignore_missing_imports` to prevent false positives from libraries that don't fully support typing.
 
-> Check the Development: Code Formatting section to see examples of how to use these tools.
+> Check the [Code Formatting](#code-formatting) section to see examples of how to use these tools.
 
 ---
 
@@ -340,25 +367,23 @@ if __name__ == "__main__":
 
 ### Startup Methods
 
-The `DiscordBot` class provides three methods to start your bot, catering to different use cases:
+The `DiscordBot` class provides three methods to start your bot:
 
 1. **`run()` (Recommended)**
-    - **Description:** The standard, most robust way to start the bot. It handles the event loop, signal handling (
-      Ctrl+C), and cleanup automatically.
+    - **Description:** The standard, most robust way to start the bot. It handles the event loop, signals (Ctrl+C and
+      SIGTERM), and cleanup automatically.
     - **Usage:** `bot.run()`
     - **When to use:** For almost all standard use cases where the bot is the main application.
 
 2. **`run_with_asyncio()`**
-    - **Description:** Creates a new asyncio event loop and runs the bot inside it. Useful if you need a fresh loop but
-      want specific control or the error handling wrapper provided by this template.
+    - **Description:** Same as `run()`, but always with the default asyncio event loop instead of uvloop.
     - **Usage:** `bot.run_with_asyncio()`
-    - **When to use:** If you need to run the bot synchronously but require a specific asyncio setup different from the
-      standard `run()` method.
+    - **When to use:** If a library doesn't work with uvloop. You can also set `USE_UVLOOP=false`.
 
 3. **`start()`**
     - **Description:** An `async` method that starts the bot connection. It **does not** handle the event loop; you must
-      await it inside an existing loop.
-    - **Usage:** `await bot.start()`
+      await it inside an existing loop, and close the bot yourself.
+    - **Usage:** `async with bot: await bot.start()`
     - **When to use:** If you are integrating the bot into a larger async application (e.g., running alongside a web
       server like FastAPI or Aiohttp) and already have an event loop running.
 
@@ -455,6 +480,15 @@ async def setup(bot: DiscordBot):
     await bot.add_cog(MyEventCog(bot))
 ```
 
+#### Logging and Errors
+
+Use `self.bot.logger` in cogs, or the standard `logging.getLogger(__name__)` in any other module of the `bot` package.
+Both follow `LOG_LEVEL` and write to the same console and log file.
+
+You don't need a `try`/`except` around every command. Unexpected errors in commands and event listeners are logged,
+saved to the `error_log` table, and the user gets a friendly reply. To handle an error yourself, add a handler to the
+command (`@my_command.error`) or cog (`cog_app_command_error`): the global handler won't reply anymore.
+
 #### Ignoring Cogs
 
 To temporarily disable a cog without deleting it, add it to `IGNORED_COGS` in your `.env` file:
@@ -479,7 +513,7 @@ The bot includes a powerful database manager that works with both SQLite and Pos
 from bot.database.models import GuildConfig, UserData
 
 # Get guild configuration
-guild_config = await bot.db.get(GuildConfig, guild_id, "guild_id")
+guild_config = await bot.db.get(GuildConfig, guild_id)
 
 # Create user data
 user = UserData(
@@ -509,9 +543,9 @@ Add your models to `bot/database/models.py` (or import them there, so Alembic ca
 
 ```python
 from datetime import datetime
-from sqlalchemy import BigInteger, DateTime, String
+from sqlalchemy import BigInteger, String
 from sqlalchemy.orm import Mapped, mapped_column
-from bot.database.models import Base, utcnow
+from bot.database.models import Base, UTCDateTime, utcnow
 
 
 class MyModel(Base):
@@ -522,8 +556,10 @@ class MyModel(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(BigInteger)
     data: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
 ```
+
+Use `UTCDateTime` for dates: it always returns timezone-aware datetimes, which SQLite doesn't do by itself.
 
 #### Database Migrations (Alembic)
 
@@ -561,12 +597,13 @@ use them). Some have prefix-based fallbacks (using `!`) for troubleshooting:
 - `/admin load <extension>` - Load a cog
 - `/admin unload <extension>` - Unload a cog
 - `/admin cogs` - List all loaded cogs
-- `/admin shutdown` - Shut down the bot
+- `/admin shutdown` - Shut down the bot (Docker Compose starts it again, use `docker compose stop` to keep it off)
 - `/admin dbhealth` (or `!dbhealth`) - Check database health
 
 #### Settings Commands (Manage Server permission)
 
-- `/settings prefix [prefix]` - Show or change the prefix for text commands in this server
+- `/settings prefix [prefix]` - Show or change the prefix for text commands in this server. It replaces the default
+  prefix, mentioning the bot (`@YourBot help`) always works
 - `/settings reset-prefix` - Reset the prefix to `DISCORD_PREFIX`
 
 #### General Commands (All Users)
@@ -583,13 +620,19 @@ Built-in slash commands available to all users:
 
 ```bash
 # Format with black
-black bot/
+black .
 
 # Lint with ruff
-ruff check bot/
+ruff check .
 
 # Type checking with mypy
-mypy bot/
+mypy bot main.py tests
+```
+
+To run black and ruff automatically before every commit:
+
+```bash
+pre-commit install
 ```
 
 ### Testing
@@ -599,9 +642,21 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests run without connecting to Discord: they check the configuration, the database manager, the migrations, and
-that all cogs load and produce valid slash command definitions. The same checks (plus black, ruff and mypy) run on
-every push and pull request with GitHub Actions (`.github/workflows/ci.yml`).
+The tests run without connecting to Discord: they check the configuration, the database manager, the migrations, startup
+and shutdown, and that all cogs load and produce valid slash command definitions. `tests/test_commands.py` shows how to
+test your own slash commands with a fake interaction.
+
+The database tests also run on PostgreSQL when you set `TEST_POSTGRES_URL`. Use an empty database, because **the tests
+delete the bot's tables**:
+
+```bash
+docker run --rm -d --name bot-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:5433:5432 postgres:17-alpine
+TEST_POSTGRES_URL=postgresql://postgres:test@localhost:5433/postgres pytest
+docker stop bot-test-db
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs all of this on every pull request and push to `main`, together with
+black, ruff, mypy and a build of the Docker image.
 
 ### Hot Reloading
 
@@ -647,7 +702,7 @@ docker compose up -d --build
 2. Set `ENVIRONMENT=production` in your `.env` file
 3. Set `DATABASE_MIGRATIONS=true` and use Alembic migrations for schema changes
 4. Use strong passwords for database credentials
-5. Enable log rotation to prevent disk space issues
+5. Set `LOG_RETENTION_DAYS` so the command and error logs don't grow forever (log files are rotated automatically)
 6. Use Docker secrets for sensitive data
 7. Back up your database regularly
 8. Check `docker ps`: the container is marked `unhealthy` when the bot loses its connection to Discord
@@ -665,7 +720,7 @@ docker compose up -d --build
 
 **Database errors:**
 
-- Ensure the `data/` directory exists and is writable
+- Ensure the `data/` directory is writable (it's created automatically)
 - For PostgreSQL, verify connection details and that the database is running
 - Check database health with `!dbhealth` command
 
