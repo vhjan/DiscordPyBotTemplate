@@ -12,6 +12,7 @@ GitHub: https://github.com/jvherck
 import asyncio
 from logging.config import fileConfig
 from pathlib import Path
+from typing import Any, Literal
 
 from alembic import context
 from sqlalchemy import make_url, pool
@@ -19,7 +20,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from bot.core.config import BotConfig
-from bot.database.models import Base
+from bot.database.models import Base, UTCDateTime
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -43,6 +44,13 @@ def get_url() -> str:
     return config.get_main_option("sqlalchemy.url") or BotConfig().database_url
 
 
+def render_item(type_: str, obj: Any, autogen_context: Any) -> str | Literal[False]:
+    """Write custom column types as plain SQLAlchemy types, so migrations don't depend on the bot's code."""
+    if type_ == "type" and isinstance(obj, UTCDateTime):
+        return "sa.DateTime(timezone=True)"
+    return False
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -61,6 +69,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         render_as_batch=True,
+        render_item=render_item,
     )
 
     with context.begin_transaction():
@@ -73,6 +82,7 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         # SQLite can't alter columns, batch mode recreates the table instead
         render_as_batch=connection.dialect.name == "sqlite",
+        render_item=render_item,
     )
 
     with context.begin_transaction():

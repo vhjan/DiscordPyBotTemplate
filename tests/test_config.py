@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from bot.core.config import DEFAULT_SQLITE_URL, DatabaseType
+from bot.core.config import DEFAULT_SQLITE_URL, DatabaseType, LogLevel
 from tests.conftest import make_config
 
 
@@ -45,6 +45,41 @@ def test_postgres_ignores_sqlite_url() -> None:
         postgres_db="discord",
     )
     assert config.database_url.startswith("postgresql+asyncpg://")
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("postgres://u:p%40ss@host/db", "postgresql+asyncpg://u:p%40ss@host/db"),
+        ("postgresql://u:p@host/db", "postgresql+asyncpg://u:p@host/db"),
+        ("postgresql://u:p@host/db?sslmode=require", "postgresql+asyncpg://u:p@host/db?ssl=require"),
+    ],
+)
+def test_postgres_url_is_normalized(url: str, expected: str) -> None:
+    """Hosting providers hand out all of these."""
+    assert make_config(database_type="postgresql", database_url=url).database_url == expected
+
+
+@pytest.mark.parametrize(
+    ("database_type", "url"),
+    [("sqlite", "postgresql://u:hunter2@host/db"), ("postgresql", "mysql://u:hunter2@host/db"), ("sqlite", "hunter2")],
+)
+def test_wrong_database_url_fails(database_type: str, url: str) -> None:
+    """Never fall back to another database silently, and don't print the password."""
+    with pytest.raises(ValidationError, match="DATABASE_URL") as error:
+        make_config(database_type=database_type, database_url=url)
+    assert "hunter2" not in str(error.value)
+
+
+def test_secrets_are_not_printed() -> None:
+    config = make_config(discord_token="secret", database_type="postgresql", database_url="postgresql://u:secret@h/d")
+    assert "secret" not in repr(config)
+
+
+def test_enums_ignore_case() -> None:
+    config = make_config(log_level="debug", environment="Production")
+    assert config.log_level == LogLevel.DEBUG
+    assert config.is_production
 
 
 def test_postgres_without_credentials_fails() -> None:

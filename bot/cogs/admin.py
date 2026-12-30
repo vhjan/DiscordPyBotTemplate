@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from bot.core.bot import DiscordBot
 
 SyncSpec = Literal["global", "current", "copy", "clear"]
+COGS_PREFIX = "bot.cogs."
 
 
 # GroupCog: all slash commands below become subcommands of /admin.
@@ -123,18 +124,25 @@ class Admin(commands.GroupCog, group_name="admin", group_description="Bot owner 
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """Suggest loaded extensions."""
-        names = sorted(name.removeprefix("bot.cogs.") for name in self.bot.extensions)
+        names = sorted(name.removeprefix(COGS_PREFIX) for name in self.bot.extensions)
         return [app_commands.Choice(name=name, value=name) for name in names if current.lower() in name.lower()][:25]
 
     async def _unloaded_extension_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:
         """Suggest extensions in the cogs folder that aren't loaded."""
-        names = [name for name in self.bot.available_extensions() if f"bot.cogs.{name}" not in self.bot.extensions]
+        names = [name for name in self.bot.available_extensions() if f"{COGS_PREFIX}{name}" not in self.bot.extensions]
         return [app_commands.Choice(name=name, value=name) for name in names if current.lower() in name.lower()][:25]
 
     async def _manage_extension(self, interaction: discord.Interaction, action: str, extension: str) -> None:
         """Load, reload or unload an extension and report the result."""
+        # Loading an extension can take longer than the 3 seconds Discord waits for a response
+        await interaction.response.defer(ephemeral=True)
+
+        if action == "unload" and f"{COGS_PREFIX}{extension}" == __name__:
+            await interaction.followup.send("❌ The admin extension can't unload itself, reload it instead")
+            return
+
         method = {
             "load": self.bot.load_extension,
             "reload": self.bot.reload_extension,
@@ -142,13 +150,16 @@ class Admin(commands.GroupCog, group_name="admin", group_description="Bot owner 
         }[action]
 
         try:
-            await method(f"bot.cogs.{extension}")
+            await method(f"{COGS_PREFIX}{extension}")
         except commands.ExtensionError as e:
-            await interaction.response.send_message(f"❌ Failed to {action} extension: {e}", ephemeral=True)
-            self.bot.logger.error(f"Failed to {action} extension {extension}: {e}")
+            self.bot.logger.error(f"Failed to {action} extension {extension}", exc_info=e)
+            await interaction.followup.send(f"❌ Failed to {action} extension: {e}"[:2000])
             return
 
-        await interaction.response.send_message(f"✅ {action.capitalize()}ed extension: {extension}", ephemeral=True)
+        await interaction.followup.send(
+            f"✅ {action.capitalize()}ed extension: {extension}\n"
+            "-# Added, removed or changed the options of a slash command? Use `/admin sync` to update Discord."
+        )
         self.bot.logger.info(f"{action.capitalize()}ed extension: {extension}")
 
     @app_commands.command(name="reload", description="Reload a cog/extension")

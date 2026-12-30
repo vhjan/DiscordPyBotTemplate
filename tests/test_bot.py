@@ -47,6 +47,16 @@ async def test_guild_prefix_is_cached(bot: DiscordBot) -> None:
     assert await bot.get_guild_prefix(1) == "?"
 
 
+async def test_guild_prefix_replaces_the_default(bot: DiscordBot) -> None:
+    bot._connection.user = MagicMock(id=99)
+    message = MagicMock(spec=discord.Message)
+    message.guild.id = 1
+
+    assert await bot._get_prefix(bot, message) == ["<@99> ", "<@!99> ", "!"]
+    await bot.set_guild_prefix(1, "?")
+    assert await bot._get_prefix(bot, message) == ["<@99> ", "<@!99> ", "?"]
+
+
 def test_rate_limit() -> None:
     bot = DiscordBot(config=make_config(max_commands_per_minute=2))
     message = MagicMock(spec=discord.Message)

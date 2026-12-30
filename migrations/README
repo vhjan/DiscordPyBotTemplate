@@ -1,1 +1,1 @@
-Generic single-database configuration with an async dbapi.
+Alembic database migrations, see "Database Migrations" in README.md.

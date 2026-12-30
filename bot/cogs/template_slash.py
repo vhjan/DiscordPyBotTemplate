@@ -74,8 +74,8 @@ class TemplateSlash(commands.Cog):
     async def embed(
         self,
         interaction: discord.Interaction,
-        title: str,
-        description: str,
+        title: app_commands.Range[str, 1, 256],
+        description: app_commands.Range[str, 1, 4096],
         color: str | None = None,
     ) -> None:
         """
@@ -91,9 +91,7 @@ class TemplateSlash(commands.Cog):
         embed_color = discord.Color.blue()
         if color:
             try:
-                # Remove # if present
-                color = color.lstrip("#")
-                embed_color = discord.Color(int(color, 16))
+                embed_color = discord.Color.from_str(f"#{color.removeprefix('#')}")
             except ValueError:
                 await interaction.response.send_message(
                     "❌ Invalid color code. Use hex format like #FF5733", ephemeral=True
@@ -190,7 +188,7 @@ class TemplateSlash(commands.Cog):
 
     @commands.hybrid_command(name="echo", description="Repeat a message (works as /echo and !echo)")
     @app_commands.describe(text="The text to repeat")
-    async def echo(self, ctx: commands.Context, *, text: str) -> None:
+    async def echo(self, ctx: commands.Context, *, text: commands.Range[str, 1, 2000]) -> None:
         """
         Hybrid command: registered both as a slash command and a prefix command.
         Use ctx.send/ctx.reply, they work for both invocation types.

@@ -14,12 +14,25 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings as PydanticBaseSettings
 from pydantic_settings import NoDecode, SettingsConfigDict
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 from .. import __version__
 
 
-class Environment(StrEnum):
+class CaseInsensitiveStrEnum(StrEnum):
+    """String enum that ignores case when looking up values, so both `LOG_LEVEL=info` and `LOG_LEVEL=INFO` work."""
+
+    @classmethod
+    def _missing_(cls, value: object) -> CaseInsensitiveStrEnum | None:
+        if isinstance(value, str):
+            for member in cls:
+                if member.value.lower() == value.strip().lower():
+                    return member
+        return None
+
+
+class Environment(CaseInsensitiveStrEnum):
     """Environment types."""
 
     DEVELOPMENT = "development"
@@ -27,7 +40,7 @@ class Environment(StrEnum):
     PRODUCTION = "production"
 
 
-class LogLevel(StrEnum):
+class LogLevel(CaseInsensitiveStrEnum):
     """Logging levels."""
 
     DEBUG = "DEBUG"
@@ -37,7 +50,7 @@ class LogLevel(StrEnum):
     CRITICAL = "CRITICAL"
 
 
-class PresenceType(StrEnum):
+class PresenceType(CaseInsensitiveStrEnum):
     """Bot presence types."""
 
     PLAYING = "playing"
@@ -48,7 +61,7 @@ class PresenceType(StrEnum):
     CUSTOM = "custom"  # Shows PRESENCE_TEXT as a custom status, without a "Playing"/"Watching" prefix
 
 
-class PresenceStatus(StrEnum):
+class PresenceStatus(CaseInsensitiveStrEnum):
     """Bot status types."""
 
     ONLINE = "online"
@@ -57,7 +70,7 @@ class PresenceStatus(StrEnum):
     INVISIBLE = "invisible"
 
 
-class DatabaseType(StrEnum):
+class DatabaseType(CaseInsensitiveStrEnum):
     """Database types."""
 
     SQLITE = "sqlite"
@@ -85,10 +98,13 @@ class BotConfig(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        # Validation errors are printed on startup, don't let them expose the token or database password
+        hide_input_in_errors=True,
     )
 
     # Discord Configuration
-    discord_token: str | None = Field(default=None, description="Discord bot token")
+    # repr=False: keep secrets out of logs and tracebacks when the config is printed
+    discord_token: str | None = Field(default=None, repr=False, description="Discord bot token")
     discord_prefix: str = Field(default="!", description="Command prefix")
     # NoDecode: parse the comma-separated value ourselves instead of expecting JSON
     owner_ids: Annotated[set[int], NoDecode] = Field(
@@ -112,6 +128,7 @@ class BotConfig(BaseSettings):
     database_type: DatabaseType = Field(default=DatabaseType.SQLITE, description="Database type")
     database_url: str | None = Field(
         default=None,
+        repr=False,
         description="Database connection URL (built from POSTGRES_* or defaulting to SQLite when not set)",
     )
     database_migrations: bool = Field(
@@ -119,19 +136,23 @@ class BotConfig(BaseSettings):
         description="Run Alembic migrations on startup instead of creating missing tables with create_all",
     )
 
+    log_retention_days: int = Field(
+        default=0, ge=0, description="Delete command and error logs older than this many days (0 = keep forever)"
+    )
+
     # PostgreSQL specific
     postgres_user: str | None = Field(default=None, description="PostgreSQL username")
-    postgres_password: str | None = Field(default=None, description="PostgreSQL password")
+    postgres_password: str | None = Field(default=None, repr=False, description="PostgreSQL password")
     postgres_db: str | None = Field(default=None, description="PostgreSQL database name")
     postgres_host: str = Field(default="postgres", description="PostgreSQL host")
-    postgres_port: int = Field(default=5432, description="PostgreSQL port")
+    postgres_port: int = Field(default=5432, ge=1, le=65535, description="PostgreSQL port")
 
     # Logging Configuration
     log_level: LogLevel = Field(default=LogLevel.INFO, description="Logging level")
     log_to_file: bool = Field(default=True, description="Enable file logging")
     log_file_path: str = Field(default="logs/bot.log", description="Log file path")
-    log_max_bytes: int = Field(default=10485760, description="Max log file size (10MB)")
-    log_backup_count: int = Field(default=5, description="Number of backup log files")
+    log_max_bytes: int = Field(default=10485760, ge=0, description="Max log file size (10MB)")
+    log_backup_count: int = Field(default=5, ge=0, description="Number of backup log files")
 
     # Feature Flags
     enable_command_logging: bool = Field(default=True, description="Enable command logging")
@@ -183,31 +204,57 @@ class BotConfig(BaseSettings):
 
     @model_validator(mode="after")
     def build_database_url(self) -> BotConfig:
-        """Build the PostgreSQL URL from POSTGRES_* settings, or normalize the SQLite URL to use aiosqlite."""
+        """Validate DATABASE_URL and normalize it to use the async drivers, or build it from the other settings."""
+        url: URL | None = None
+        if self.database_url:
+            try:
+                url = make_url(self.database_url)
+            except ArgumentError:
+                raise ValueError("DATABASE_URL is not a valid database URL") from None
+
         if self.database_type == DatabaseType.POSTGRESQL:
-            if not self.database_url or not self.database_url.startswith("postgresql"):
-                if not all([self.postgres_user, self.postgres_password, self.postgres_db]):
-                    raise ValueError(
-                        "DATABASE_TYPE=postgresql requires either a postgresql DATABASE_URL or "
-                        "POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB"
-                    )
-                # URL.create escapes special characters in the password
-                self.database_url = URL.create(
-                    "postgresql+asyncpg",
-                    username=self.postgres_user,
-                    password=self.postgres_password,
-                    host=self.postgres_host,
-                    port=self.postgres_port,
-                    database=self.postgres_db,
-                ).render_as_string(hide_password=False)
-            elif self.database_url.startswith("postgresql://"):
-                self.database_url = self.database_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-        else:
-            if not self.database_url or not self.database_url.startswith("sqlite"):
-                self.database_url = DEFAULT_SQLITE_URL
-            elif self.database_url.startswith("sqlite://"):
-                self.database_url = self.database_url.replace("sqlite://", "sqlite+aiosqlite://", 1)
+            url = self._build_postgres_url(url)
+        elif url is None:
+            url = make_url(DEFAULT_SQLITE_URL)
+        elif not url.drivername.startswith("sqlite"):
+            # Falling back to SQLite here would silently store data in the wrong database
+            raise ValueError(f"DATABASE_URL is a {url.drivername} URL, but DATABASE_TYPE is sqlite")
+        elif url.drivername == "sqlite":
+            url = url.set(drivername="sqlite+aiosqlite")
+
+        self.database_url = url.render_as_string(hide_password=False)
         return self
+
+    def _build_postgres_url(self, url: URL | None) -> URL:
+        """Normalize a PostgreSQL DATABASE_URL, or build one from the POSTGRES_* settings."""
+        # A SQLite URL is ignored, so switching databases only requires changing DATABASE_TYPE
+        if url is None or url.drivername.startswith("sqlite"):
+            if not (self.postgres_user and self.postgres_password and self.postgres_db):
+                raise ValueError(
+                    "DATABASE_TYPE=postgresql requires either a postgresql DATABASE_URL or "
+                    "POSTGRES_USER, POSTGRES_PASSWORD and POSTGRES_DB"
+                )
+            # URL.create escapes special characters in the password
+            return URL.create(
+                "postgresql+asyncpg",
+                username=self.postgres_user,
+                password=self.postgres_password,
+                host=self.postgres_host,
+                port=self.postgres_port,
+                database=self.postgres_db,
+            )
+
+        # Hosting providers often hand out postgres:// URLs, which SQLAlchemy doesn't recognize
+        if url.drivername in ("postgres", "postgresql"):
+            url = url.set(drivername="postgresql+asyncpg")
+        elif not url.drivername.startswith("postgresql"):
+            raise ValueError(f"DATABASE_URL is a {url.drivername} URL, but DATABASE_TYPE is postgresql")
+
+        # asyncpg calls the libpq option `sslmode` just `ssl`
+        if url.drivername == "postgresql+asyncpg" and "sslmode" in url.query:
+            sslmode = url.query["sslmode"]
+            url = url.difference_update_query(["sslmode"]).update_query_pairs([("ssl", str(sslmode))])
+        return url
 
     @property
     def is_production(self) -> bool:

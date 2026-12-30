@@ -8,11 +8,15 @@ GitHub: https://github.com/jvherck
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import pkgutil
+import signal
 import sys
 import time
 import traceback
+from collections.abc import Callable, Coroutine
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +27,8 @@ from discord.ext import commands, tasks
 from bot.core.config import BotConfig, PresenceStatus, PresenceType
 from bot.core.tree import BotCommandTree
 from bot.database.manager import DatabaseManager
-from bot.database.models import CommandLog, ErrorLog, GuildConfig
-from bot.utils.logger import setup_discord_logging, setup_logger
+from bot.database.models import CommandLog, ErrorLog, GuildConfig, utcnow
+from bot.utils.logger import setup_logging
 
 try:
     import uvloop
@@ -72,8 +76,7 @@ class DiscordBot(commands.Bot):
         intents = discord.Intents(**self.config.get_intents())
 
         # Initialize logger
-        self.logger = setup_logger(self.config.bot_name, self.config)
-        setup_discord_logging(self.config)
+        self.logger = setup_logging(self.config)
 
         if self.config.owner_ids:
             kwargs.setdefault("owner_ids", self.config.owner_ids)
@@ -97,6 +100,7 @@ class DiscordBot(commands.Bot):
         self.db: DatabaseManager | None = None
         self.start_time: float | None = None
         self._is_ready = False
+        self._shutdown_task: asyncio.Task[None] | None = None
 
         # Guild ID -> custom prefix (None if the guild uses the default prefix)
         self._prefix_cache: dict[int, str | None] = {}
@@ -128,14 +132,14 @@ class DiscordBot(commands.Bot):
         Returns:
             List of valid prefixes
         """
-        prefixes = [self.config.discord_prefix]
+        prefix = self.config.discord_prefix
 
         if message.guild:
-            guild_prefix = await self.get_guild_prefix(message.guild.id)
-            if guild_prefix and guild_prefix != self.config.discord_prefix:
-                prefixes.insert(0, guild_prefix)
+            # Replaces the default prefix, servers often change it because another bot uses the same one
+            prefix = await self.get_guild_prefix(message.guild.id) or prefix
 
-        return commands.when_mentioned_or(*prefixes)(bot, message)
+        # Mentioning the bot always works, in case someone forgets the prefix
+        return commands.when_mentioned_or(prefix)(bot, message)
 
     async def get_guild_prefix(self, guild_id: int) -> str | None:
         """
@@ -153,10 +157,10 @@ class DiscordBot(commands.Bot):
         prefix = None
         if self.db:
             try:
-                guild_config = await self.db.get(GuildConfig, guild_id, "guild_id")
+                guild_config = await self.db.get(GuildConfig, guild_id)
                 prefix = guild_config.prefix if guild_config else None
-            except Exception as e:
-                self.logger.error(f"Error fetching guild prefix: {e}")
+            except Exception:
+                self.logger.exception("Error fetching guild prefix")
                 return None
 
         self._prefix_cache[guild_id] = prefix
@@ -173,7 +177,9 @@ class DiscordBot(commands.Bot):
         if not self.db:
             raise RuntimeError("Database not initialized")
 
-        guild_config = await self.db.get(GuildConfig, guild_id, "guild_id") or GuildConfig(guild_id=guild_id)
+        guild_config = await self.db.get(GuildConfig, guild_id) or GuildConfig(
+            guild_id=guild_id, timezone=self.config.timezone
+        )
         guild_config.prefix = prefix
         await self.db.update(guild_config)
         self._prefix_cache[guild_id] = prefix
@@ -203,18 +209,15 @@ class DiscordBot(commands.Bot):
 
         if self.config.healthcheck_file:
             self._healthcheck_heartbeat.start()
+        if self.config.log_retention_days:
+            self._delete_old_logs.start()
 
         self.logger.info("Setup hook completed")
 
     async def _initialize_database(self) -> None:
         """Initialize database connection."""
-        try:
-            self.db = DatabaseManager(self.config, self.logger)
-            await self.db.initialize()
-        except Exception as e:
-            self.logger.critical(f"Failed to initialize database: {e}")
-            self.logger.critical(traceback.format_exc())
-            raise
+        self.db = DatabaseManager(self.config, self.logger)
+        await self.db.initialize()
 
     @staticmethod
     def available_extensions() -> list[str]:
@@ -256,9 +259,8 @@ class DiscordBot(commands.Bot):
                 await self.load_extension(cog_name)
                 self.logger.info(f"Loaded extension: {cog_name}")
                 loaded += 1
-            except Exception as e:
-                self.logger.error(f"Failed to load extension {cog_name}: {e}")
-                self.logger.error(traceback.format_exc())
+            except Exception:
+                self.logger.exception(f"Failed to load extension {cog_name}")
                 failed += 1
 
         self.logger.info(f"Extension loading complete: {loaded} loaded, {failed} failed")
@@ -350,6 +352,8 @@ class DiscordBot(commands.Bot):
 
     async def _global_rate_limit_check(self, ctx: commands.Context) -> bool:
         """Global check applying the per-user rate limit to prefix commands."""
+        if ctx.interaction:
+            return True  # Hybrid command used as slash command: already counted by BotCommandTree
         retry_after = self.check_rate_limit(ctx.message)
         if retry_after is not None:
             raise commands.CommandOnCooldown(self.rate_limit_cooldown, retry_after, commands.BucketType.user)
@@ -359,6 +363,19 @@ class DiscordBot(commands.Bot):
     # Prefix command events
     # ------------------------------------------------------------------
 
+    async def invoke(self, ctx: commands.Context, /) -> None:
+        """
+        Invoke a prefix command, and remember when it started to measure its execution time.
+
+        Args:
+            ctx: Command context
+        """
+        ctx.started_at = time.perf_counter()
+        await super().invoke(ctx)
+
+    # Hybrid commands used as slash commands trigger both the prefix command events below and the app command
+    # events. They're logged as app commands, so the prefix command events skip them (ctx.interaction is set).
+
     async def on_command(self, ctx: commands.Context) -> None:
         """
         Called when a command is invoked.
@@ -366,7 +383,7 @@ class DiscordBot(commands.Bot):
         Args:
             ctx: Command context
         """
-        if self.config.enable_command_logging:
+        if self.config.enable_command_logging and not ctx.interaction:
             self.logger.info(
                 f"Command '{ctx.command.qualified_name}' invoked by {ctx.author} "
                 f"in {ctx.guild.name if ctx.guild else 'DM'}"
@@ -379,7 +396,7 @@ class DiscordBot(commands.Bot):
         Args:
             ctx: Command context
         """
-        if self.config.enable_command_logging and self.db:
+        if self.config.enable_command_logging and self.db and not ctx.interaction:
             await self._log_command(ctx, success=True)
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
@@ -394,40 +411,55 @@ class DiscordBot(commands.Bot):
             return  # Ignore command not found errors
 
         # Let commands and cogs with their own error handler deal with it
-        if ctx.command and ctx.command.has_error_handler():
-            return
-        if ctx.cog and ctx.cog.has_error_handler():
+        has_own_handler = bool(
+            (ctx.command and ctx.command.has_error_handler()) or (ctx.cog and ctx.cog.has_error_handler())
+        )
+
+        # Hybrid command used as slash command, that failed with an app command error
+        if isinstance(error, commands.HybridCommandError) and ctx.interaction and not has_own_handler:
+            await self.tree.on_error(ctx.interaction, error.original)
             return
 
         if self.config.enable_command_logging and self.db:
-            await self._log_command(ctx, success=False, error=error)
+            if ctx.interaction and ctx.interaction.command:
+                await self.log_app_command(ctx.interaction, ctx.interaction.command, success=False, error=error)
+            else:
+                await self._log_command(ctx, success=False, error=error)
+
+        if has_own_handler:
+            return
+
+        if isinstance(error, (commands.NotOwner, commands.DisabledCommand)) and not ctx.interaction:
+            return  # Don't reveal owner-only or disabled commands
 
         if isinstance(error, commands.MissingRequiredArgument):
-            await ctx.send(f"❌ Missing required argument: `{error.param.name}`")
+            message = f"❌ Missing required argument: `{error.param.name}`"
         elif isinstance(error, commands.UserInputError):
-            await ctx.send(f"❌ {error}")
+            message = f"❌ {error}"
         elif isinstance(error, commands.MissingPermissions):
-            await ctx.send(
-                f"❌ You don't have permission to use this command. "
-                f"Required: {', '.join(error.missing_permissions)}"
+            message = (
+                f"❌ You don't have permission to use this command. Required: {', '.join(error.missing_permissions)}"
             )
         elif isinstance(error, commands.BotMissingPermissions):
-            await ctx.send(f"❌ I don't have the required permissions. Missing: {', '.join(error.missing_permissions)}")
+            message = f"❌ I don't have the required permissions. Missing: {', '.join(error.missing_permissions)}"
         elif isinstance(error, commands.CommandOnCooldown):
-            await ctx.send(f"⏰ This command is on cooldown. Try again in {error.retry_after:.1f} seconds.")
+            message = f"⏰ This command is on cooldown. Try again in {error.retry_after:.1f} seconds."
         elif isinstance(error, commands.NoPrivateMessage):
-            await ctx.send("❌ This command can't be used in DMs.")
-        elif isinstance(error, (commands.NotOwner, commands.DisabledCommand)):
-            return  # Don't reveal owner-only or disabled commands
-        elif isinstance(error, commands.CheckFailure):
-            await ctx.send("❌ You can't use this command.")
+            message = "❌ This command can't be used in DMs."
+        elif isinstance(error, (commands.CheckFailure, commands.DisabledCommand)):
+            message = "❌ You can't use this command."
         else:
             # Unexpected error: unwrap CommandInvokeError to get the original exception
             original = getattr(error, "original", error)
             self.logger.error(f"Command error in {ctx.command}: {original}", exc_info=original)
             if self.config.enable_error_reporting and self.db:
                 await self.log_error(original, ctx=ctx)
-            await ctx.send("❌ An unexpected error occurred while executing the command.")
+            message = "❌ An unexpected error occurred while executing the command."
+
+        # The bot may not be allowed to send messages in this channel.
+        # ephemeral only applies to hybrid commands used as slash command.
+        with contextlib.suppress(discord.HTTPException):
+            await ctx.send(message, ephemeral=True)
 
     # ------------------------------------------------------------------
     # App command events (errors are handled in BotCommandTree.on_error)
@@ -454,6 +486,11 @@ class DiscordBot(commands.Bot):
     # ------------------------------------------------------------------
     # Database logging
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _elapsed(started_at: float | None) -> float | None:
+        """Seconds since a `time.perf_counter()` value, or None if the command never started running."""
+        return time.perf_counter() - started_at if started_at is not None else None
 
     async def _log_command(
         self,
@@ -483,11 +520,11 @@ class DiscordBot(commands.Bot):
                 is_slash_command=False,
                 success=success,
                 error_message=str(error) if error else None,
-                execution_time=(discord.utils.utcnow() - ctx.message.created_at).total_seconds(),
+                execution_time=self._elapsed(getattr(ctx, "started_at", None)),
             )
             await self.db.create(command_log)
-        except Exception as e:
-            self.logger.error(f"Failed to log command: {e}")
+        except Exception:
+            self.logger.exception("Failed to log command")
 
     async def log_app_command(
         self,
@@ -516,17 +553,18 @@ class DiscordBot(commands.Bot):
                 is_slash_command=True,
                 success=success,
                 error_message=str(error) if error else None,
-                execution_time=(discord.utils.utcnow() - interaction.created_at).total_seconds(),
+                execution_time=self._elapsed(interaction.extras.get("started_at")),
             )
             await self.db.create(command_log)
-        except Exception as e:
-            self.logger.error(f"Failed to log app command: {e}")
+        except Exception:
+            self.logger.exception("Failed to log app command")
 
     async def log_error(
         self,
         error: BaseException,
         ctx: commands.Context | None = None,
         interaction: discord.Interaction | None = None,
+        source: str | None = None,
     ) -> None:
         """
         Log error to database.
@@ -535,6 +573,7 @@ class DiscordBot(commands.Bot):
             error: The error that occurred
             ctx: Optional command context
             interaction: Optional interaction
+            source: Where the error happened when it isn't in a command, e.g. the name of an event
         """
         try:
             if ctx:
@@ -548,7 +587,8 @@ class DiscordBot(commands.Bot):
                 user_id = interaction.user.id
                 command_name = interaction.command.qualified_name if interaction.command else None
             else:
-                guild_id = channel_id = user_id = command_name = None
+                guild_id = channel_id = user_id = None
+                command_name = source
 
             error_log = ErrorLog(
                 guild_id=guild_id,
@@ -560,18 +600,50 @@ class DiscordBot(commands.Bot):
                 traceback="".join(traceback.format_exception(type(error), error, error.__traceback__)),
             )
             await self.db.create(error_log)
-        except Exception as e:
-            self.logger.error(f"Failed to log error: {e}")
+        except Exception:
+            self.logger.exception("Failed to log error")
 
     # ------------------------------------------------------------------
-    # Health check
+    # Event errors
     # ------------------------------------------------------------------
+
+    async def on_error(self, event_method: str, /, *args: Any, **kwargs: Any) -> None:
+        """
+        Called when an event listener raises an exception.
+
+        Args:
+            event_method: Name of the event, e.g. `on_message`
+            *args: Arguments of the event
+            **kwargs: Keyword arguments of the event
+        """
+        error = sys.exc_info()[1]
+        self.logger.error(f"Error in event listener '{event_method}': {error}", exc_info=error)
+
+        if error and self.config.enable_error_reporting and self.db:
+            await self.log_error(error, source=event_method)
+
+    # ------------------------------------------------------------------
+    # Background tasks
+    # ------------------------------------------------------------------
+
+    @tasks.loop(hours=24)
+    async def _delete_old_logs(self) -> None:
+        """Delete command and error logs older than LOG_RETENTION_DAYS, on startup and then daily."""
+        if not self.db:
+            return
+        try:
+            deleted = await self.db.delete_logs_before(utcnow() - timedelta(days=self.config.log_retention_days))
+        except Exception:
+            self.logger.exception("Failed to delete old logs")  # Try again tomorrow instead of stopping the task
+        else:
+            if deleted:
+                self.logger.info(f"Deleted {deleted} logs older than {self.config.log_retention_days} days")
 
     @tasks.loop(seconds=30)
     async def _healthcheck_heartbeat(self) -> None:
         """Touch the health check file while the bot is connected, so Docker can detect a hung bot."""
         if self.is_ready() and not self.is_closed() and math.isfinite(self.latency):
-            Path(self.config.healthcheck_file).touch()
+            Path(self.config.healthcheck_file).touch()  # noqa: ASYNC240 (too fast to matter)
 
     @_healthcheck_heartbeat.before_loop
     async def _before_healthcheck_heartbeat(self) -> None:
@@ -582,17 +654,25 @@ class DiscordBot(commands.Bot):
     # ------------------------------------------------------------------
 
     async def close(self) -> None:
-        """Close bot and cleanup resources."""
+        """Close the bot and clean up resources. Safe to call more than once."""
+        if self._shutdown_task is None:
+            self._shutdown_task = asyncio.create_task(self._shutdown())
+        # shield: finish the cleanup, even if the command or task that called close() is cancelled
+        await asyncio.shield(self._shutdown_task)
+
+    async def _shutdown(self) -> None:
+        """Disconnect from Discord and close the database."""
         self.logger.info("Shutting down bot...")
 
         self._healthcheck_heartbeat.cancel()
+        self._delete_old_logs.cancel()
 
-        # Close bot connection
-        await super().close()
-
-        # Close database connection after the bot is closed, so running commands can still finish their queries
-        if self.db:
-            await self.db.close()
+        try:
+            await super().close()
+        finally:
+            # After the bot is closed, so running commands can still finish their queries
+            if self.db:
+                await self.db.close()
 
         self.logger.info("Bot shutdown complete")
 
@@ -619,40 +699,58 @@ class DiscordBot(commands.Bot):
 
         await super().start(token, *args, **kwargs)
 
-    async def _runner(self, token: str | None) -> None:
-        """Start the bot and make sure it's closed afterwards."""
+    async def _runner(self, token: str) -> None:
+        """Start the bot and make sure it's completely closed afterwards, also on SIGTERM."""
+        loop = asyncio.get_running_loop()
+        main_task = asyncio.current_task()
+        assert main_task is not None
+        terminated = False
+
+        def on_sigterm() -> None:
+            nonlocal terminated
+            terminated = True
+            self.logger.info("Received SIGTERM")
+            main_task.cancel()
+
+        # Sent by `docker stop` and systemd. Without a handler, the process is killed without any cleanup.
+        # Not supported on Windows, or outside the main thread.
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+
         async with self:
-            await self.start(token)
+            try:
+                await self.start(token)
+            except asyncio.CancelledError:
+                if not terminated:
+                    raise
+            finally:
+                await self.close()
+
+    def _run(self, runner: Callable[[Coroutine[Any, Any, None]], None], token: str | None) -> None:
+        """Run the bot with the given event loop runner until it's stopped."""
+        token = token or self.config.discord_token
+        if not token:
+            raise ValueError("No Discord token found, set DISCORD_TOKEN in your .env file.")
+
+        # Same behaviour as discord.py's run(): exit quietly on Ctrl+C
+        with contextlib.suppress(KeyboardInterrupt):
+            runner(self._runner(token))
 
     def run_with_asyncio(self, token: str | None = None) -> None:
         """
-        Run the bot using asyncio.run(), always with the default asyncio event loop.
-
-        This method creates a new asyncio event loop and runs the start() method
-        inside it. It handles KeyboardInterrupt and logs fatal errors.
-
-        Use this method if:
-        - You don't want uvloop to be used, even when it's installed.
-        - You want specific error handling wrapper around the start process provided here.
+        Run the bot with the default asyncio event loop, even when uvloop is installed and enabled.
 
         Args:
             token: Discord bot token (uses config if not provided)
         """
-        try:
-            asyncio.run(self._runner(token))
-        except KeyboardInterrupt:
-            self.logger.info("Received keyboard interrupt")
-        except Exception as e:
-            self.logger.critical(f"Fatal error: {e}")
-            self.logger.critical(traceback.format_exc())
-            raise
+        self._run(asyncio.run, token)
 
-    def run(self, token: str | None = None, *args: Any, **kwargs: Any) -> None:
+    def run(self, token: str | None = None) -> None:
         """
         Run the bot, blocking until it's stopped.
 
         This is the RECOMMENDED way to start the bot for most users.
-        It handles the event loop, Ctrl+C, and cleanup automatically, and uses
+        It handles the event loop, Ctrl+C, SIGTERM, and cleanup automatically, and uses
         uvloop (a faster event loop) when it's installed and USE_UVLOOP is enabled.
 
         Use this method if:
@@ -661,24 +759,9 @@ class DiscordBot(commands.Bot):
 
         Args:
             token: Discord bot token (uses config if not provided)
-            *args: Additional arguments passed to super().run() when uvloop isn't used
-            **kwargs: Additional keyword arguments passed to super().run() when uvloop isn't used
         """
-        token = token or self.config.discord_token
-        if not token:
-            raise ValueError("No Discord token found in config or arguments.")
-
-        if uvloop is None or not self.config.use_uvloop:
-            # log_handler=None: logging is already configured, otherwise discord.py adds a second handler
-            kwargs.setdefault("log_handler", None)
-            super().run(token, *args, **kwargs)
-            return
-
-        try:
-            uvloop.run(self._runner(token))
-        except KeyboardInterrupt:
-            # Same behaviour as discord.py's run(): exit quietly on Ctrl+C
-            pass
+        use_uvloop = uvloop is not None and self.config.use_uvloop
+        self._run(uvloop.run if use_uvloop else asyncio.run, token)
 
     @property
     def uptime(self) -> float | None:

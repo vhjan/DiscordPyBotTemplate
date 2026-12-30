@@ -5,8 +5,11 @@ Copyright (c) 2026 Jan Van Herck
 GitHub: https://github.com/jvherck
 """
 
+import shutil
 import sys
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def main():
@@ -22,12 +25,12 @@ def main():
     print(f"✅ Python version: {sys.version.split()[0]}")
 
     # Create .env if it doesn't exist
-    env_path = Path(".env")
-    env_example_path = Path(".env.example")
+    env_path = PROJECT_ROOT / ".env"
+    env_example_path = PROJECT_ROOT / ".env.example"
 
     if not env_path.exists() and env_example_path.exists():
         print("\n📝 Creating .env file from .env.example...")
-        env_path.write_text(env_example_path.read_text())
+        shutil.copyfile(env_example_path, env_path)
         print("✅ .env file created")
         print("⚠️  Don't forget to add your DISCORD_TOKEN!")
     elif env_path.exists():
@@ -37,10 +40,10 @@ def main():
 
     # Create required directories
     print("\n📁 Creating required directories...")
-    directories = ["logs", "data", "bot/cogs"]
+    directories = ["logs", "data"]
     for directory in directories:
-        Path(directory).mkdir(parents=True, exist_ok=True)
-        print(f"✅ Created {directory}/")
+        (PROJECT_ROOT / directory).mkdir(exist_ok=True)
+        print(f"✅ {directory}/")
 
     # Check if virtual environment is active
     print("\n🔍 Checking virtual environment...")

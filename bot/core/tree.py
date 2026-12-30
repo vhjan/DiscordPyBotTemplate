@@ -7,6 +7,8 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
+import contextlib
+import time
 from typing import TYPE_CHECKING
 
 import discord
@@ -14,6 +16,10 @@ from discord import app_commands
 
 if TYPE_CHECKING:
     from bot.core.bot import DiscordBot
+
+
+class RateLimited(app_commands.CommandOnCooldown):
+    """Raised when a user exceeds the global rate limit (MAX_COMMANDS_PER_MINUTE), before the command runs."""
 
 
 class BotCommandTree(app_commands.CommandTree["DiscordBot"]):
@@ -33,9 +39,12 @@ class BotCommandTree(app_commands.CommandTree["DiscordBot"]):
         if interaction.type is not discord.InteractionType.application_command:
             return True
 
+        # Used to measure the execution time for the command log
+        interaction.extras["started_at"] = time.perf_counter()
+
         retry_after = self.client.check_rate_limit(interaction)
         if retry_after is not None:
-            raise app_commands.CommandOnCooldown(self.client.rate_limit_cooldown, retry_after)
+            raise RateLimited(self.client.rate_limit_cooldown, retry_after)
         return True
 
     async def on_error(
@@ -52,6 +61,12 @@ class BotCommandTree(app_commands.CommandTree["DiscordBot"]):
 
         if bot.config.enable_command_logging and bot.db and interaction.command:
             await bot.log_app_command(interaction, interaction.command, success=False, error=error)
+
+        # Let commands, groups and cogs with their own error handler deal with it (discord.py calls both).
+        # Rate limited commands never get that far, so always reply to those here.
+        command = interaction.command
+        if command and not isinstance(error, RateLimited) and command._has_any_error_handlers():
+            return
 
         if isinstance(error, app_commands.CommandOnCooldown):
             message = f"⏰ Slow down! Try again in {error.retry_after:.1f} seconds."
@@ -78,10 +93,8 @@ class BotCommandTree(app_commands.CommandTree["DiscordBot"]):
 
             message = "❌ An error occurred while executing the command."
 
-        try:
+        with contextlib.suppress(discord.HTTPException):
             if interaction.response.is_done():
                 await interaction.followup.send(message, ephemeral=True)
             else:
                 await interaction.response.send_message(message, ephemeral=True)
-        except discord.HTTPException:
-            pass

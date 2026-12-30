@@ -16,6 +16,7 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
+import contextlib
 import re
 from typing import TYPE_CHECKING
 
@@ -58,10 +59,8 @@ class CounterView(ui.View):
             if isinstance(item, (ui.Button, ui.Select)):
                 item.disabled = True
         if self.message:
-            try:
+            with contextlib.suppress(discord.HTTPException):
                 await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
 
     @ui.button(label="-1", style=discord.ButtonStyle.red)
     async def decrement(self, interaction: discord.Interaction, button: ui.Button) -> None:

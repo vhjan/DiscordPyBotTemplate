@@ -50,6 +50,12 @@ class Settings(commands.GroupCog, group_name="settings", group_description="Conf
             await interaction.response.send_message(f"The prefix in this server is `{current}`", ephemeral=True)
             return
 
+        # Discord strips whitespace around messages, so a prefix starting with a space would never match
+        prefix = prefix.strip()
+        if not prefix:
+            await interaction.response.send_message("❌ The prefix can't be empty", ephemeral=True)
+            return
+
         # Storing None means "use the default prefix", so changing DISCORD_PREFIX later still applies
         await self.bot.set_guild_prefix(
             interaction.guild_id, None if prefix == self.bot.config.discord_prefix else prefix

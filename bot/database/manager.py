@@ -7,20 +7,20 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
-import traceback
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from sqlalchemy import Connection, make_url, select, text
+from sqlalchemy import Connection, delete, event, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from bot.database.models import Base
+from bot.database.models import Base, CommandLog, ErrorLog
 
 if TYPE_CHECKING:
     from bot.core.config import BotConfig
-    from bot.utils.logger import BotLogger
 
 T = TypeVar("T", bound=Base)
 
@@ -46,10 +46,18 @@ def run_migrations(connection: Connection, revision: str = "head") -> None:
     command.upgrade(alembic_config, revision)
 
 
+def _configure_sqlite(dbapi_connection: Any, _connection_record: Any) -> None:
+    """Set the SQLite options that have to be enabled for every new connection."""
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys = ON")  # Off by default: foreign keys would be ignored
+    cursor.execute("PRAGMA journal_mode = WAL")  # Allows reading while another connection is writing
+    cursor.close()
+
+
 class DatabaseManager:
     """Manages database connections and operations."""
 
-    def __init__(self, config: BotConfig, logger: BotLogger):
+    def __init__(self, config: BotConfig, logger: logging.Logger):
         """
         Initialize the database manager.
 
@@ -64,39 +72,56 @@ class DatabaseManager:
 
     async def initialize(self) -> None:
         """Initialize database connection and create tables (or run migrations)."""
-        try:
-            self.logger.info(f"Initializing database: {self.config.database_type.value}")
+        self.logger.info(f"Initializing database: {self.config.database_type.value}")
 
-            url = make_url(self.config.database_url)
-            engine_kwargs: dict[str, Any] = {"echo": self.config.debug_mode, "pool_pre_ping": True}
+        url = make_url(self.config.database_url)
+        is_sqlite = url.get_backend_name() == "sqlite"
+        engine_kwargs: dict[str, Any] = {"pool_pre_ping": True}
 
-            if url.get_backend_name() == "sqlite":
-                # SQLite won't create missing folders for the database file
-                if url.database and url.database != ":memory:":
-                    Path(url.database).parent.mkdir(parents=True, exist_ok=True)
-            else:
-                engine_kwargs.update(pool_size=10, max_overflow=20)
+        if is_sqlite:
+            # SQLite won't create missing folders for the database file
+            if url.database and url.database != ":memory:":
+                Path(url.database).parent.mkdir(parents=True, exist_ok=True)
+        else:
+            engine_kwargs.update(pool_size=10, max_overflow=20)
 
-            # Create async engine
-            self.engine = create_async_engine(url, **engine_kwargs)
+        # Create async engine
+        self.engine = create_async_engine(url, **engine_kwargs)
+        if is_sqlite:
+            event.listen(self.engine.sync_engine, "connect", _configure_sqlite)
 
-            # Create session factory
-            self.session_factory = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
+        # Create session factory
+        self.session_factory = async_sessionmaker(self.engine, class_=AsyncSession, expire_on_commit=False)
 
+        if self.config.database_migrations:
+            self.logger.info("Running database migrations...")
+            await self._run_migrations(is_sqlite)
+        else:
+            # Only creates missing tables, it won't alter existing ones (use migrations for that)
             async with self.engine.begin() as conn:
-                if self.config.database_migrations:
-                    self.logger.info("Running database migrations...")
-                    await conn.run_sync(run_migrations)
-                else:
-                    # Only creates missing tables, it won't alter existing ones (use migrations for that)
-                    await conn.run_sync(Base.metadata.create_all)
+                await conn.run_sync(Base.metadata.create_all)
 
-            self.logger.info("Database initialized successfully")
+        self.logger.info("Database initialized successfully")
 
-        except Exception as e:
-            self.logger.error(f"Failed to initialize database: {e}")
-            self.logger.error(traceback.format_exc())
-            raise
+    async def _run_migrations(self, is_sqlite: bool) -> None:
+        """
+        Upgrade the database to the latest Alembic revision.
+
+        Altering a table on SQLite means recreating it. With foreign keys enabled, dropping the old table would
+        also delete the rows referencing it (ON DELETE CASCADE), so they're disabled while migrating.
+        """
+        assert self.engine is not None
+        async with self.engine.connect() as conn:
+            if is_sqlite:
+                await conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
+                await conn.commit()  # The pragma does nothing inside a transaction
+            try:
+                await conn.run_sync(run_migrations)
+                await conn.commit()
+            finally:
+                if is_sqlite:
+                    await conn.rollback()
+                    await conn.exec_driver_sql("PRAGMA foreign_keys = ON")
 
     async def close(self) -> None:
         """Close database connection."""
@@ -140,19 +165,21 @@ class DatabaseManager:
                 await session.rollback()
                 raise
 
-    async def get(self, model: type[T], id_value: Any, id_column: str = "id") -> T | None:
+    async def get(self, model: type[T], id_value: Any, id_column: str | None = None) -> T | None:
         """
-        Get a single record by ID.
+        Get a single record by primary key, or by another unique column.
 
         Args:
             model: SQLAlchemy model class
-            id_value: Value of the ID to search for
-            id_column: Name of the ID column (default: "id")
+            id_value: Value to search for
+            id_column: Name of the column to search in (default: the primary key)
 
         Returns:
             Model instance or None if not found
         """
         async with self.get_session() as session:
+            if id_column is None:
+                return await session.get(model, id_value)
             stmt = select(model).where(getattr(model, id_column) == id_value)
             result = await session.execute(stmt)
             return result.scalar_one_or_none()
@@ -214,10 +241,27 @@ class DatabaseManager:
         """
         async with self.get_session() as session:
             stmt = select(model)
-            if limit:
+            if limit is not None:
                 stmt = stmt.limit(limit)
             result = await session.execute(stmt)
             return list(result.scalars().all())
+
+    async def delete_logs_before(self, before: datetime) -> int:
+        """
+        Delete old command and error logs.
+
+        Args:
+            before: Delete everything logged before this (timezone-aware) time
+
+        Returns:
+            Number of deleted records
+        """
+        deleted = 0
+        async with self.session() as session:
+            for model in (CommandLog, ErrorLog):
+                result = await session.execute(delete(model).where(model.timestamp < before))
+                deleted += result.rowcount
+        return deleted
 
     async def execute_raw(self, query: str, params: dict | None = None) -> list[Any]:
         """

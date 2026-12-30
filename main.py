@@ -24,14 +24,15 @@ def main() -> None:
         print(f"Invalid configuration in .env:\n{e}")
         sys.exit(1)
 
+    if not config.discord_token:
+        print("No Discord token found. Set DISCORD_TOKEN in your .env file (copy .env.example if you don't have one).")
+        sys.exit(1)
+
     # Create and run bot
     bot = DiscordBot(config=config)
 
     try:
         bot.run()
-    except KeyboardInterrupt:
-        print("\nBot stopped by user")
-        sys.exit(0)
     except discord.LoginFailure:
         print("Fatal error: invalid DISCORD_TOKEN. Check the token in your .env file.")
         sys.exit(1)
@@ -43,7 +44,7 @@ def main() -> None:
         )
         sys.exit(1)
     except Exception as e:
-        print(f"Fatal error: {e}")
+        bot.logger.critical(f"Fatal error: {e}", exc_info=e)
         sys.exit(1)
 
 

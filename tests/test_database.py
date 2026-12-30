@@ -7,16 +7,20 @@ GitHub: https://github.com/jvherck
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
+from sqlalchemy.exc import StatementError
 
+from bot.core.config import BotConfig, DatabaseType
 from bot.database.manager import ALEMBIC_INI, DatabaseManager
-from bot.database.models import Base, GuildConfig, UserData
-from bot.utils.logger import setup_logger
-from tests.conftest import make_config
+from bot.database.models import Base, CommandLog, ErrorLog, GuildConfig, UserData, utcnow
+from bot.utils.logger import setup_logging
+from tests.conftest import drop_tables, make_config
 
 
 async def test_crud(db: DatabaseManager) -> None:
@@ -26,15 +30,15 @@ async def test_crud(db: DatabaseManager) -> None:
 
     user.experience = 50
     await db.update(user)
-    assert (await db.get(UserData, 1, "user_id")).experience == 50
+    assert (await db.get(UserData, 1)).experience == 50
 
     await db.delete(user)
-    assert await db.get(UserData, 1, "user_id") is None
+    assert await db.get(UserData, 1) is None
 
 
 async def test_update_inserts_missing_record(db: DatabaseManager) -> None:
     await db.update(GuildConfig(guild_id=42, prefix="?"))
-    assert (await db.get(GuildConfig, 42, "guild_id")).prefix == "?"
+    assert (await db.get(GuildConfig, 42)).prefix == "?"
 
 
 async def test_session_rolls_back_on_error(db: DatabaseManager) -> None:
@@ -45,7 +49,7 @@ async def test_session_rolls_back_on_error(db: DatabaseManager) -> None:
             raise RuntimeError("boom")
     except RuntimeError:
         pass
-    assert await db.get(UserData, 2, "user_id") is None
+    assert await db.get(UserData, 2) is None
 
 
 async def test_execute_raw(db: DatabaseManager) -> None:
@@ -60,21 +64,55 @@ async def test_health_check(db: DatabaseManager) -> None:
 
 async def test_creates_sqlite_folder(tmp_path: Path) -> None:
     config = make_config(database_url=f"sqlite+aiosqlite:///{tmp_path / 'nested' / 'bot.db'}")
-    manager = DatabaseManager(config, setup_logger("test", config))
+    manager = DatabaseManager(config, setup_logging(config))
     await manager.initialize()
     await manager.close()
     assert (tmp_path / "nested" / "bot.db").exists()
 
 
-async def test_startup_migrations(tmp_path: Path) -> None:
-    config = make_config(database_url=f"sqlite+aiosqlite:///{tmp_path / 'bot.db'}", database_migrations=True)
-    manager = DatabaseManager(config, setup_logger("test", config))
+async def test_startup_migrations(db_config: BotConfig) -> None:
+    config = db_config.model_copy(update={"database_migrations": True})
+    manager = DatabaseManager(config, setup_logging(config))
     await manager.initialize()
     async with manager.engine.connect() as conn:
         tables = await conn.run_sync(lambda sync_conn: set(inspect(sync_conn).get_table_names()))
+    if config.database_type == DatabaseType.SQLITE:
+        # Disabled while migrating, must be enabled again afterwards
+        assert (await manager.execute_raw("PRAGMA foreign_keys"))[0][0] == 1
+    await drop_tables(manager)
     await manager.close()
     assert set(Base.metadata.tables) <= tables
     assert "alembic_version" in tables
+
+
+async def test_datetimes_are_timezone_aware(db: DatabaseManager) -> None:
+    """SQLite doesn't store timezones, so this fails with a plain DateTime(timezone=True) column."""
+    await db.create(UserData(user_id=1, username="test"))
+    user = await db.get(UserData, 1)
+    assert user.created_at.tzinfo is UTC
+    assert utcnow() - user.created_at < timedelta(minutes=1)
+
+
+async def test_naive_datetimes_are_rejected(db: DatabaseManager) -> None:
+    with pytest.raises(StatementError, match="timezone-aware"):
+        await db.create(UserData(user_id=1, username="test", created_at=datetime(2026, 1, 1)))  # noqa: DTZ001
+
+
+async def test_get_by_other_column(db: DatabaseManager) -> None:
+    await db.create(UserData(user_id=1, username="test"))
+    assert (await db.get(UserData, "test", "username")).user_id == 1
+
+
+async def test_delete_old_logs(db: DatabaseManager) -> None:
+    now = utcnow()
+    for days in (1, 100):
+        timestamp = now - timedelta(days=days)
+        await db.create(CommandLog(channel_id=1, user_id=1, command_name=f"{days} days", timestamp=timestamp))
+        await db.create(ErrorLog(error_type="Error", error_message=f"{days} days", timestamp=timestamp))
+
+    assert await db.delete_logs_before(now - timedelta(days=90)) == 2
+    assert [log.command_name for log in await db.get_all(CommandLog)] == ["1 days"]
+    assert [log.error_message for log in await db.get_all(ErrorLog)] == ["1 days"]
 
 
 def test_migrations_match_models(tmp_path: Path, monkeypatch) -> None:
