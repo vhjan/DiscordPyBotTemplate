@@ -1,5 +1,5 @@
 # NOTE: This file is used for tool configuration only.
-# Dependencies are managed via requirements.txt.
+# Dependencies are managed via requirements.in, and locked in requirements.txt.
 
 # Copyright (c) 2026 Jan Van Herck
 # GitHub: https://github.com/jvherck

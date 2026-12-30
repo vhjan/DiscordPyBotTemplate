@@ -32,6 +32,12 @@ jobs:
       - run: ruff check .
       - run: black --check .
       - run: mypy bot main.py tests
+      - name: Check that the lock files are up to date
+        run: |
+          pip install uv==0.12.17
+          uv pip compile -q --universal --python-version 3.11 requirements.in -o requirements.txt
+          uv pip compile -q --universal --python-version 3.11 requirements-dev.in -o requirements-dev.txt
+          git diff --exit-code requirements.txt requirements-dev.txt
 
   test:
     name: Test (Python ${{ matrix.python-version }})

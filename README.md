@@ -34,6 +34,7 @@ starting point to build scalable, maintainable Discord bots with clean architect
 - 🚫 Ignore specific cogs (IGNORED_COGS)
 - 📌 Simple versioning in `bot/__init__.py`
 - ✅ Test suite (pytest) and GitHub Actions CI (Python 3.11 - 3.14, SQLite, PostgreSQL and Docker)
+- 🔐 Locked dependencies, so every install gets the same versions
 - 🧹 pre-commit hooks and Dependabot updates
 - 🩺 Docker health check that detects a disconnected bot
 
@@ -83,8 +84,10 @@ DiscordPyBotTemplate/
 ├── main.py                     # Entry point
 ├── pyproject.toml              # Tool configuration (black, ruff, mypy)
 ├── README.md
-├── requirements.txt            # Bot dependencies
-└── requirements-dev.txt        # Development dependencies (tests, linters)
+├── requirements.in             # Bot dependencies (edit this one)
+├── requirements.txt            # Lock file with the exact versions, generated from requirements.in
+├── requirements-dev.in         # Development dependencies: tests, linters (edit this one)
+└── requirements-dev.txt        # Lock file with the exact versions, generated from requirements-dev.in
 ```
 
 ## Getting Started
@@ -297,7 +300,7 @@ This file serves as the centralized configuration for code quality tools. It ens
 has a consistent coding environment without needing to manually configure their editors.
 
 **Note:** This file is used **strictly for tool configuration**. Project dependencies (libraries like `discord.py`) are
-managed separately in `requirements.txt`.
+managed separately, see [Dependencies](#dependencies).
 
 The following tools are pre-configured:
 
@@ -615,6 +618,23 @@ Built-in slash commands available to all users:
 - `/serverinfo` - Display server information (guild only)
 
 ## Development
+
+### Dependencies
+
+The dependencies are listed in `requirements.in` and `requirements-dev.in`. The exact versions of everything that gets
+installed are locked in `requirements.txt` and `requirements-dev.txt`, so your computer, CI and Docker all use the same.
+
+To add, remove or change a dependency, edit the `.in` file and update the lock files with
+[uv](https://docs.astral.sh/uv/) (`pip install uv`):
+
+```bash
+uv pip compile --universal --python-version 3.11 requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.11 requirements-dev.in -o requirements-dev.txt
+```
+
+Versions that are already locked stay the same. Add `--upgrade` to both commands to update everything, or
+`--upgrade-package discord.py` for a single package. Then install the result with
+`pip install -r requirements-dev.txt`.
 
 ### Code Formatting
 
