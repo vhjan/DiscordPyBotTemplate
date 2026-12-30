@@ -18,9 +18,12 @@ services:
     environment:
       - ENVIRONMENT=production
       - HEALTHCHECK_FILE=/tmp/bot-healthy # Used by the HEALTHCHECK in the Dockerfile
+      - FORCE_COLOR=1 # Colored output in `docker compose logs`, even though it isn't a terminal
     volumes:
-      - ./logs:/app/logs
-      - ./data:/app/data
+      # Named volumes get the right permissions for the non-root user in the image. Bind mounts (./data:/app/data)
+      # also work, but on Linux you have to create the folders first and make them writable for user ID 1000.
+      - bot_data:/app/data
+      - bot_logs:/app/logs
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,6 +82,10 @@ services:
   #     - postgres
 
 volumes:
+  bot_data:
+    driver: local
+  bot_logs:
+    driver: local
   postgres_data:
     driver: local
 

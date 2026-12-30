@@ -63,6 +63,8 @@ docs/
 # Tests
 tests/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 

@@ -24,6 +24,10 @@ select = [
     "C", # flake8-comprehensions
     "B", # flake8-bugbear
     "UP", # pyupgrade
+    "SIM", # flake8-simplify
+    "ASYNC", # flake8-async: blocking calls in async functions, which freeze the whole bot
+    "DTZ", # flake8-datetimez: datetimes without timezone
+    "LOG", # flake8-logging
 ]
 ignore = [
     "E501", # line too long (handled by black)
