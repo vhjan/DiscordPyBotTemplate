@@ -1,606 +1,554 @@
 # Discord.py Bot Template
 
-A modern, production-ready Discord bot boilerplate built with Python 3.11+ and discord.py 2.6.4. Use this as your
-starting point to build scalable, maintainable Discord bots with clean architecture and modern best practices.
+A starting point for Discord bots, built with Python 3.11+ and discord.py 2.7+. It comes with configuration, logging,
+error handling, a database, tests and Docker already set up, so you can start with the commands of your bot.
+
+This is a template, not a library: you create your own repository from it and change whatever you want.
 
 ## Features
 
-✨ **Core Features**
+**Bot**
 
-- 🤖 Built with discord.py 2.6.4
-- 🐍 Python 3.11+ support (tested up to 3.14)
-- ⚙️ Type-safe configuration management with Pydantic
-- 🎨 Beautiful colored console logging with file rotation
-- 📊 SQLAlchemy 2.0 with async support (SQLite & PostgreSQL)
-- 🔄 Automatic cog/extension loading system
-- 🛡️ Comprehensive error handling and logging
-- 📝 Command usage tracking
-- 🎭 Customizable bot presence and status
-- 🔧 Guild-specific configuration support
+- 🎯 Slash commands, prefix commands, hybrid commands, context menus and UI components
+- 🔄 Cogs are loaded automatically, and can be reloaded while the bot is running
+- 🛡️ Errors in commands and event listeners are logged, saved to the database, and answered with a friendly message
+- 📝 Command usage log, with automatic cleanup of old logs
+- 🚦 Rate limit per user across all commands
+- 🔧 Prefix per server
+- 🎭 Configurable presence and status
+- 🛑 Clean shutdown on Ctrl+C, `docker stop` and `/admin shutdown`
 
-🚀 **Developer Experience**
+**Infrastructure**
 
-- 📦 Easy setup with Docker and docker-compose
-- 🔒 Environment-based configuration with .env
-- 📋 Type hints throughout the codebase
-- 🎯 **Slash commands only** (modern Discord UI)
-- 🔌 Hot-reloadable extensions
-- 📊 Database health monitoring
-- 📚 Template cogs for slash commands and events
-- 🚫 Ignore specific cogs (IGNORED_COGS)
-- 📌 Simple versioning in `bot/__init__.py`
+- ⚙️ Validated configuration from `.env` with Pydantic
+- 📊 SQLAlchemy 2 (async) with SQLite or PostgreSQL, and Alembic for database migrations
+- 🎨 Colored console logging and rotating log files
+- 🩺 Docker image with a health check that detects a disconnected bot
+- ⚡ uvloop event loop when available
+
+**Development**
+
+- 📚 Example cogs for slash commands, events, background tasks, buttons, layouts and modals
+- ✅ Tests with pytest, and GitHub Actions for Python 3.11 - 3.14, SQLite, PostgreSQL and Docker
+- 🧹 black, ruff, mypy and pre-commit are configured
+- 🔐 Locked dependencies, with monthly updates from Dependabot
+
+## Getting Started
+
+You need [Python 3.11 or higher](https://www.python.org/downloads/) and a Discord account. Docker and PostgreSQL are
+optional, you don't need them to develop your bot.
+
+### 1. Create Your Own Repository
+
+Click **Use this template > Create a new repository** at the top of the GitHub page, and clone the repository you
+created:
+
+```bash
+git clone https://github.com/<your-username>/<your-bot>.git
+cd <your-bot>
+```
+
+Or do both at once with the [GitHub CLI](https://cli.github.com/):
+
+```bash
+gh repo create my-discord-bot --template vhjan/DiscordPyBotTemplate --private --clone
+cd my-discord-bot
+```
+
+Not using GitHub? Download the template with **Code > Download ZIP**, and run `git init` in the extracted folder.
+
+### 2. Create a Discord Application
+
+In the [Discord Developer Portal](https://discord.com/developers/applications):
+
+1. Click **New Application**
+2. Under **Bot**, click **Reset Token** and copy the token. Anyone who has it can control your bot, so keep it secret
+3. Under **Bot > Privileged Gateway Intents**, enable **Server Members Intent** and **Message Content Intent**
+   (or turn them off in `.env`, see [Privileged Intents](#privileged-intents))
+4. Under **OAuth2 > URL Generator**, select the scopes `bot` and `applications.commands` and the permissions your bot
+   needs. Open the generated URL to invite the bot to your server
+
+### 3. Install and Configure
+
+```bash
+# Create and activate a virtual environment
+python -m venv .venv
+source .venv/bin/activate     # Windows: .venv\Scripts\activate
+
+# Install the bot and the development tools (tests, linters)
+pip install -r requirements-dev.txt
+
+# Create .env from .env.example
+python scripts/setup.py
+```
+
+Open `.env` and set `DISCORD_TOKEN` to the token you copied. The other settings have working defaults.
+
+### 4. Run the Bot
+
+```bash
+python main.py
+```
+
+Discord only shows slash commands after you sync them. Send `!sync` in your server once, and again whenever you add or
+remove a slash command, or change its name, description or options. Then try `/ping`. If the commands don't show up,
+restart Discord.
+
+### 5. Make It Yours
+
+- [ ] Set `BOT_NAME` in `.env`, and the version and author in `bot/__init__.py`
+- [ ] Change `name` and both `container_name`s in `docker-compose.yml`, if you're going to use Docker. Do this before the
+      first start, because the name of the data volumes depends on it
+- [ ] Replace this README with one about your bot
+- [ ] Keep the copyright notice in `LICENSE`, and add your own license if you publish your bot
+- [ ] Delete the example cogs (`bot/cogs/template_*.py`) when you no longer need them
 
 ## Project Structure
 
 ```
-DiscordPyBotTemplate/
 ├── bot/
-│   ├── cogs/
-│   │   ├── __init__.py
-│   │   ├── admin.py            # Admin slash commands (owner only)
-│   │   ├── general.py          # General slash commands
-│   │   ├── template_events.py  # Template for event listeners
-│   │   └── template_slash.py   # Template for slash commands
+│   ├── cogs/                   # Your commands and event listeners go here
+│   │   ├── admin.py            # Commands for the bot owner
+│   │   ├── general.py          # /ping, /info and /serverinfo
+│   │   ├── settings.py         # Settings per server (prefix)
+│   │   └── template_*.py       # Examples, not loaded by default
 │   ├── core/
-│   │   ├── __init__.py
 │   │   ├── bot.py              # Main bot class
-│   │   └── config.py           # Configuration with Pydantic
+│   │   ├── config.py           # Settings from .env
+│   │   └── tree.py             # Rate limiting and error handling for slash commands
 │   ├── database/
-│   │   ├── __init__.py
 │   │   ├── manager.py          # Database operations
-│   │   └── models.py           # SQLAlchemy models
+│   │   └── models.py           # Database tables
 │   ├── utils/
-│   │   ├── __init__.py
-│   │   └── logger.py           # Colored logging setup
-│   └── __init__.py             # Package init + version management
-├── data/                       # SQLite database (auto-created)
-├── logs/                       # Log files (auto-created)
-├── scripts/                    # Scripts to run for easy setup/management (`python scripts/script.py`)
-├── .env.example                # Example configuration
-├── .gitignore
-├── docker-compose.yml
-├── Dockerfile
-├── LICENSE
+│   │   └── logger.py           # Logging setup
+│   └── __init__.py             # Version and author
+├── migrations/                 # Alembic database migrations
+├── scripts/setup.py            # Creates .env and checks your installation
+├── tests/
+├── .github/                    # CI and Dependabot
 ├── main.py                     # Entry point
-├── pyproject.toml              # Tool configuration (black, ruff, mypy)
-├── README.md
-└── requirements.txt
+├── .env.example                # All settings, with explanations
+├── requirements.in             # Dependencies of the bot (edit this one)
+├── requirements.txt            # Lock file, generated from requirements.in
+├── requirements-dev.in         # Development tools (edit this one)
+├── requirements-dev.txt        # Lock file, generated from requirements-dev.in
+├── pyproject.toml              # Settings of black, ruff, mypy and pytest
+├── alembic.ini                 # Settings of Alembic
+├── Dockerfile
+└── docker-compose.yml
 ```
 
-## Getting Started
+The bot creates `data/` (SQLite database) and `logs/` when it needs them. Git ignores both, and `.env`.
 
-### Prerequisites
+## Building Your Bot
 
-- Python 3.11 or higher
-- A Discord bot token ([Create one here](https://discord.com/developers/applications))
-- (Optional) PostgreSQL database
-- (Optional) Docker and Docker Compose
+### Cogs
 
-### Installation
-
-#### Option 1: Use as Template (Recommended)
-
-1. **Click "Use this template" on GitHub** or clone the repository
-   ```bash
-   git clone https://github.com/jvherck/DiscordPyBotTemplate.git my-discord-bot
-   cd my-discord-bot
-   ```
-
-2. **Create a virtual environment**
-   ```bash
-   python -m venv .venv
-
-   # On Windows
-   .venv\Scripts\activate
-
-   # On Unix/MacOS
-   source .venv/bin/activate
-   ```
-
-3. **Install dependencies**
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Configure environment variables**
-   ```bash
-   # Copy the example env file
-   cp .env.example .env
-
-   # Edit .env and add your Discord bot token
-   # Minimum required: DISCORD_TOKEN
-   ```
-
-5. **Run the bot**
-   ```bash
-   python main.py
-   ```
-
-#### Option 2: Docker Setup
-
-1. **Clone the repository**
-   ```bash
-   git clone <your-repo-url>
-   cd DiscordPyBotTemplate
-   ```
-
-2. **Configure environment variables**
-   ```bash
-   cp .env.example .env
-   # Edit .env and add your configuration
-   ```
-
-3. **Build and run with Docker Compose**
-   ```bash
-   # Start with SQLite (default)
-   docker compose up -d bot
-
-   # Or start with PostgreSQL
-   docker compose up -d
-   ```
-
-4. **View logs**
-   ```bash
-   docker compose logs -f bot
-   ```
-
-5. **Stop the bot**
-   ```bash
-   docker compose down
-   ```
-
-## Configuration
-
-### Environment Variables
-
-Configure your bot by editing the `.env` file. Here are the most important settings:
-
-#### Required Settings
-
-```env
-DISCORD_TOKEN=your_bot_token_here
-```
-
-#### Bot Settings
-
-```env
-DISCORD_PREFIX=!                    # Command prefix (used for admin fallback commands)
-BOT_NAME=MyDiscordBot              # Bot name for logging
-ENVIRONMENT=development            # development, staging, production
-IGNORED_COGS=template_slash,template_events  # Comma-separated cogs to ignore on startup
-```
-
-> **Note:** Version is managed in `bot/__init__.py` - no need to set it in `.env`
-
-#### Database Settings
-
-```env
-# SQLite (default)
-DATABASE_TYPE=sqlite
-DATABASE_URL=sqlite:///data/bot.db
-
-# PostgreSQL (uncomment to use)
-# DATABASE_TYPE=postgresql
-# POSTGRES_USER=botuser
-# POSTGRES_PASSWORD=secure_password
-# POSTGRES_DB=discord_bot
-# POSTGRES_HOST=postgres
-# POSTGRES_PORT=5432
-```
-
-#### Logging Settings
-
-```env
-LOG_LEVEL=INFO                     # DEBUG, INFO, WARNING, ERROR, CRITICAL
-LOG_TO_FILE=true
-LOG_FILE_PATH=logs/bot.log
-LOG_MAX_BYTES=10485760             # 10MB
-LOG_BACKUP_COUNT=5
-```
-
-#### Feature Flags
-
-```env
-ENABLE_COMMAND_LOGGING=true        # Log command usage to database
-ENABLE_ERROR_REPORTING=true        # Log errors to database
-ENABLE_PRESENCE_UPDATE=true        # Update bot presence/status
-```
-
-#### Bot Presence
-
-```env
-PRESENCE_TYPE=playing              # playing, watching, listening, streaming
-PRESENCE_TEXT=with commands | !help
-PRESENCE_STATUS=online             # online, idle, dnd, invisible
-```
-
-See `.env.example` for all available configuration options.
-
-### `pyproject.toml` tool configuration
-
-This file serves as the centralized configuration for code quality tools. It ensures that everyone using this template
-has a consistent coding environment without needing to manually configure their editors.
-
-**Note:** This file is used **strictly for tool configuration**. Project dependencies (libraries like `discord.py`) are
-managed separately in `requirements.txt`.
-
-The following tools are pre-configured:
-
-- **Black (Formatter):**
-    - Configured with a **line length of 120** (instead of the default 88) to accommodate modern screens and slightly
-      longer
-    - discord.py lines.
-    - Targets Python 3.11+ syntax.
-
-> **JetBrains Integration:** If you use PyCharm, you can configure the IDE to use the Black binary (and this
-> configuration file) automatically when you run the standard "Reformat Code" action.
-> 1. Go to **Settings/Preferences** > **Tools** > **Black**.
-> 2. Check the box **"On code reformat"**.
-> 3. Now, pressing `Ctrl+Alt+L` (or your specific reformat shortcut) will format the file using Black settings
-     defined here.
->
-> ![use-black-formatter-setting.png](resources/images/use-black-formatter-setting.png)
-
-- **Ruff (Linter):**
-    - A high-performance replacement for Flake8 and Isort.
-    - Sorts imports automatically and catches common bugs or style issues.
-    - Configured to ignore minor stylistic nitpicks so you can focus on logic.
-
-
-- **Mypy (Type Checker):**
-    - **Beginner-Friendly Mode:** Strictness settings are set to `false`. Mypy will help you catch logical errors (like
-      adding a string to a number) but will **not** force you to write type hints for every single function.
-    - Includes `ignore_missing_imports` to prevent false positives from libraries that don't fully support typing.
-
-> Check the Development: Code Formatting section to see examples of how to use these tools.
-
----
-
-## Usage
-
-This is a **boilerplate** - you're meant to clone/fork it and build your bot directly on top of it. This is your
-starting codebase, not a library to install.
-
-### Building Your Bot
-
-1. **Modify the bot configuration** in `.env` to match your needs
-2. **Add your own cogs** to the `bot/cogs/` directory
-3. **Customize the bot behavior** by editing `bot/core/bot.py`
-4. **Add your own database models** in `bot/database/models.py`
-5. **Update bot metadata** in `bot/__init__.py` (version, author)
-
-### Extending the Bot Class
-
-You can subclass `DiscordBot` in `main.py` for custom initialization:
+A cog is a class with related commands and event listeners. Every file in `bot/cogs/` is loaded on startup, so adding a
+command starts with a new file, for example `bot/cogs/fun.py`:
 
 ```python
-from bot import DiscordBot, BotConfig
+from __future__ import annotations
 
+from typing import TYPE_CHECKING
 
-class MyBot(DiscordBot):
-    """Your custom bot."""
-
-    async def on_ready(self):
-        await super().on_ready()
-        self.logger.info("My custom bot is ready!")
-        # Add your custom startup logic here
-
-
-if __name__ == "__main__":
-    bot = MyBot()
-    bot.run()
-```
-
-### Startup Methods
-
-The `DiscordBot` class provides three methods to start your bot, catering to different use cases:
-
-1. **`run()` (Recommended)**
-    - **Description:** The standard, most robust way to start the bot. It handles the event loop, signal handling (
-      Ctrl+C), and cleanup automatically.
-    - **Usage:** `bot.run()`
-    - **When to use:** For almost all standard use cases where the bot is the main application.
-
-2. **`run_with_asyncio()`**
-    - **Description:** Creates a new asyncio event loop and runs the bot inside it. Useful if you need a fresh loop but
-      want specific control or the error handling wrapper provided by this template.
-    - **Usage:** `bot.run_with_asyncio()`
-    - **When to use:** If you need to run the bot synchronously but require a specific asyncio setup different from the
-      standard `run()` method.
-
-3. **`start()`**
-    - **Description:** An `async` method that starts the bot connection. It **does not** handle the event loop; you must
-      await it inside an existing loop.
-    - **Usage:** `await bot.start()`
-    - **When to use:** If you are integrating the bot into a larger async application (e.g., running alongside a web
-      server like FastAPI or Aiohttp) and already have an event loop running.
-
-### Creating Cogs
-
-Create new cogs in the `bot/cogs/` directory. They will be automatically loaded on startup.
-
-#### Template Cogs
-
-The template includes two example cogs (ignored by default in `.env`):
-
-1. **`template_slash.py`** - Shows how to create slash commands
-    - Simple slash commands
-    - Commands with parameters and choices
-    - Command groups (subcommands)
-    - Embed creation
-
-2. **`template_events.py`** - Shows how to handle Discord events
-    - Message events (`on_message`, `on_message_edit`, `on_message_delete`)
-    - Member events (`on_member_join`, `on_member_remove`)
-    - Reaction events (`on_reaction_add`, `on_raw_reaction_add`)
-    - Voice state events (`on_voice_state_update`)
-
-To use these templates:
-
-1. Copy the template file and rename it
-2. Modify the code to fit your needs
-3. Remove it from `IGNORED_COGS` in `.env` (or remove the `IGNORED_COGS` line entirely)
-
-#### Slash Command Example
-
-```python
 import discord
 from discord import app_commands
 from discord.ext import commands
-from bot.core.bot import DiscordBot
+
+if TYPE_CHECKING:
+    from bot.core.bot import DiscordBot
 
 
-class MyCog(commands.Cog):
-    """My custom cog."""
-
-    def __init__(self, bot: DiscordBot):
-        self.bot = bot
-
-    @app_commands.command(name="mycommand", description="My custom command")
-    @app_commands.describe(text="Some text parameter")
-    async def my_command(self, interaction: discord.Interaction, text: str):
-        """My custom slash command."""
-        await interaction.response.send_message(f"You said: {text}")
-
-
-async def setup(bot: DiscordBot):
-    """Required setup function."""
-    await bot.add_cog(MyCog(bot))
-```
-
-#### Event Listener Example
-
-```python
-import discord
-from discord.ext import commands
-from bot.core.bot import DiscordBot
-
-
-class MyEventCog(commands.Cog):
-    """Handle Discord events."""
+class Fun(commands.Cog):
+    """Commands just for fun."""
 
     def __init__(self, bot: DiscordBot):
         self.bot = bot
+
+    @app_commands.command(name="say", description="Repeat a message")
+    @app_commands.describe(text="The text to repeat")
+    async def say(self, interaction: discord.Interaction, text: str) -> None:
+        await interaction.response.send_message(text)
 
     @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        """Listen for messages."""
-        if message.author.bot:
-            return
-        # Handle message event
-        pass
+    async def on_member_join(self, member: discord.Member) -> None:
+        self.bot.logger.info(f"{member} joined {member.guild.name}")
 
 
-async def setup(bot: DiscordBot):
-    """Required setup function."""
-    await bot.add_cog(MyEventCog(bot))
+async def setup(bot: DiscordBot) -> None:
+    """Called by discord.py when the cog is loaded."""
+    await bot.add_cog(Fun(bot))
 ```
 
-#### Ignoring Cogs
+Restart the bot (or use `/admin load fun`) and send `!sync`.
 
-To temporarily disable a cog without deleting it, add it to `IGNORED_COGS` in your `.env` file:
+#### Example Cogs
 
-```env
-IGNORED_COGS=template_slash,template_events,work_in_progress_cog
-```
+- **`template_slash.py`**: options, choices, autocomplete, subcommands, cooldowns, context menus, user-installable
+  commands, timestamps, hybrid commands and embeds
+- **`template_events.py`**: message, member, reaction and voice events, and background tasks (every 30 minutes and daily)
+- **`template_ui.py`**: buttons and selects, buttons that keep working after a restart, Components v2 layouts and modals
 
-This is useful for:
+To use one as the start of your own cog, copy it to a new file in `bot/cogs/` and change the class and command names.
+The copy is loaded automatically.
 
-- Keeping template cogs in your project for reference
-- Disabling work-in-progress features
-- Testing without certain cogs loaded
+To try an example without changing it, remove it from `IGNORED_COGS` in `.env` and restart the bot. `IGNORED_COGS` works
+for your own cogs too, for example when one isn't finished yet. An empty `IGNORED_COGS` loads everything, including the
+examples.
 
-### Database Usage
+#### Reloading
 
-The bot includes a powerful database manager that works with both SQLite and PostgreSQL.
+After changing a cog, `/admin reload <name>` loads the new code without restarting the bot. Changes outside `bot/cogs/`
+need a restart.
 
-#### Using Existing Models
+### Errors and Logging
 
-```python
-from bot.database.models import GuildConfig, UserData
+You don't need a `try`/`except` around every command. Unexpected errors in commands and event listeners are logged and
+saved to the `error_log` table, and the user gets a friendly reply to a failed command.
 
-# Get guild configuration
-guild_config = await bot.db.get(GuildConfig, guild_id, "guild_id")
+To handle errors yourself, add a handler to the command (`@my_command.error`) or cog (`cog_app_command_error`, or
+`cog_command_error` for prefix commands). The bot won't send its own reply then.
 
-# Create user data
-user = UserData(
-    user_id=123456789,
-    username="TestUser",
-    experience=100,
-    level=5
-)
-await bot.db.create(user)
-
-# Update user data
-user.experience += 50
-await bot.db.update(user)
-```
-
-#### Creating Custom Models
-
-```python
-from datetime import datetime
-from sqlalchemy import BigInteger, String
-from sqlalchemy.orm import Mapped, mapped_column
-from bot.database.models import Base
-
-
-class MyModel(Base):
-    """Custom database model."""
-
-    __tablename__ = "my_table"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(BigInteger)
-    data: Mapped[str] = mapped_column(String(255))
-    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
-```
+Use `self.bot.logger` in cogs, or the standard `logging.getLogger(__name__)` in any other module of the `bot` package.
+Both follow `LOG_LEVEL` and write to the console and the log file.
 
 ### Built-in Commands
 
-#### Admin Commands (Owner Only)
+| Command                                  | Who can use it           | Description                                             |
+|------------------------------------------|--------------------------|---------------------------------------------------------|
+| `/ping`                                  | Everyone                 | Show the latency                                        |
+| `/info`                                  | Everyone                 | Show information about the bot                          |
+| `/serverinfo`                            | Everyone                 | Show information about the server                       |
+| `/settings prefix [prefix]`              | Manage Server permission | Show or change the prefix in this server                |
+| `/settings reset-prefix`                 | Manage Server permission | Go back to `DISCORD_PREFIX`                             |
+| `/admin sync`, `!sync`                   | Bot owner                | Sync the slash commands                                 |
+| `/admin load`, `reload`, `unload <name>` | Bot owner                | Manage cogs while the bot is running                    |
+| `/admin cogs`                            | Bot owner                | List the loaded cogs                                    |
+| `/admin dbhealth`, `!dbhealth`           | Bot owner                | Check the database connection                           |
+| `/admin shutdown`                        | Bot owner                | Stop the bot (Docker Compose will start it again)       |
 
-Most admin commands are slash commands, but some have prefix-based fallbacks (using `!`) for troubleshooting:
+The bot owner is the owner or team of the application in the Developer Portal, or the users in `OWNER_IDS`. Server
+administrators can see the `/admin` commands, but not use them.
 
-- `/sync` (or `!sync`) - Sync slash commands (with options for global, current guild, copy, or clear)
-- `/reload <extension>` - Reload a cog
-- `/load <extension>` - Load a cog
-- `/unload <extension>` - Unload a cog
-- `/cogs` - List all loaded cogs
-- `/shutdown` - Shut down the bot
-- `/dbhealth` (or `!dbhealth`) - Check database health
+A server prefix replaces the default one. Mentioning the bot (`@YourBot sync`) always works, even without the Message
+Content intent.
 
-#### General Commands (All Users)
+`!sync` and `/admin sync` have four options:
 
-Built-in slash commands available to all users:
+- `global` (default): sync to all servers
+- `copy`: copy all commands to the current server, useful for testing
+- `clear`: remove the commands that were added with `copy`
+- `current`: sync only the commands that were made for the current server
 
-- `/ping` - Check bot latency
-- `/info` - Display bot information
-- `/serverinfo` - Display server information (guild only)
+### Database
+
+The bot uses SQLite by default, without any setup. Use the database through `self.bot.db` in a cog:
+
+```python
+from bot.database.models import UserData
+
+# Create
+user = await self.bot.db.create(UserData(user_id=123456789, username="Test", level=5))
+
+# Read, by primary key or another unique column (None if it doesn't exist)
+user = await self.bot.db.get(UserData, 123456789)
+users = await self.bot.db.get_all(UserData, limit=10)
+
+# Update: only writes what you changed, and inserts the record if it doesn't exist yet
+user.experience += 50
+await self.bot.db.update(user)
+
+# Delete
+await self.bot.db.delete(user)
+
+# Multiple operations in one transaction (rolled back if an exception is raised)
+async with self.bot.db.session() as session:
+    session.add(UserData(user_id=1, username="a"))
+    session.add(UserData(user_id=2, username="b"))
+
+# Raw SQL (always pass values as parameters)
+rows = await self.bot.db.execute_raw("SELECT * FROM user_data WHERE level > :level", {"level": 5})
+```
+
+#### Models
+
+The bot itself uses `CommandLog`, `ErrorLog` and the prefix in `GuildConfig`. `UserData` and the other columns of
+`GuildConfig` are examples. Add your own models to `bot/database/models.py`:
+
+```python
+class MemberWarning(Base):
+    """A warning given to a member."""
+
+    __tablename__ = "warnings"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger)  # Discord IDs don't fit in a normal integer
+    reason: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow)
+```
+
+Use `UTCDateTime` for dates: it always returns timezone-aware datetimes, which SQLite doesn't do by itself.
+
+#### Migrations
+
+By default, the bot creates missing tables on startup. It never changes tables that already exist: if you add a column
+to a model, your existing database won't get it. While you're still experimenting, you can delete `data/bot.db` and
+start over. Once you have data to keep, use [Alembic](https://alembic.sqlalchemy.org/) migrations instead:
+
+1. Set `DATABASE_MIGRATIONS=true` in `.env`. The bot now runs the migrations in `migrations/versions/` on startup.
+
+2. If you already started the bot before, its tables were created without Alembic. Tell Alembic that they match the
+   existing migrations. Do this once, **before** you change your models:
+   ```bash
+   alembic stamp head
+   ```
+
+3. Whenever you change your models, generate a migration, check the generated file and commit it:
+   ```bash
+   alembic revision --autogenerate -m "add warnings table"
+   ```
+
+4. Restart the bot to apply it, or run `alembic upgrade head`. `alembic downgrade -1` undoes the last migration.
+
+Did you already add or change models before switching to migrations? If you don't need your data, delete `data/bot.db`,
+run `alembic upgrade head` and continue with step 3.
+
+### Changing the Bot Class
+
+For changes to the bot itself, edit `bot/core/bot.py`. You can also make a subclass, and use it in `main.py` instead of
+`DiscordBot`:
+
+```python
+from bot import DiscordBot
+
+
+class MyBot(DiscordBot):
+    async def setup_hook(self) -> None:
+        """Runs once, before the bot connects to Discord (on_ready can run multiple times)."""
+        await super().setup_hook()
+        self.logger.info("Put your own startup code here")
+```
+
+`main.py` starts the bot with `bot.run()`, which handles the event loop, Ctrl+C and SIGTERM. There are two alternatives:
+
+- `bot.run_with_asyncio()` does the same without uvloop, in case a library doesn't work with it. Setting
+  `USE_UVLOOP=false` has the same effect.
+- `bot.start()` runs the bot inside an event loop you already have, for example next to a web server:
+  `async with bot: await bot.start()`
+
+## Configuration
+
+The bot reads its settings from `.env` and validates them on startup. [`.env.example`](.env.example) lists all settings
+with an explanation. To add your own, add a field to `BotConfig` in `bot/core/config.py`: `my_setting: int = 5` is set
+with `MY_SETTING` and available as `self.bot.config.my_setting`.
+
+### Privileged Intents
+
+Discord requires you to enable these in the Developer Portal, otherwise the bot exits with an error on startup:
+
+| Setting                  | Default | Needed for                                                |
+|--------------------------|---------|-----------------------------------------------------------|
+| `INTENT_MEMBERS`         | `true`  | Member join and leave events, and the list of members     |
+| `INTENT_MESSAGE_CONTENT` | `true`  | Prefix commands, and reading messages in event listeners  |
+| `INTENT_PRESENCES`       | `false` | Status and activities of members                          |
+
+Turn off the ones you don't need. Discord has to approve them for bots in 100 or more servers.
+
+### PostgreSQL
+
+Set `DATABASE_TYPE=postgresql`, and either the `POSTGRES_*` settings or a `DATABASE_URL`. Without Docker, also change
+`POSTGRES_HOST` to `localhost` or the address of your server.
+
+`postgres://` and `postgresql://` URLs from hosting providers work, including `?sslmode=require`. `channel_binding` is
+ignored, because asyncpg doesn't support it. The bot refuses to start if the URL has other options that asyncpg doesn't
+support, or doesn't match `DATABASE_TYPE`.
+
+### Rate Limiting
+
+`MAX_COMMANDS_PER_MINUTE` limits how many commands a user can run per minute, over all commands together. For a limit on
+one command, use `@app_commands.checks.cooldown(...)` (slash) or `@commands.cooldown(...)` (prefix). See `/slow` in
+`template_slash.py`.
 
 ## Development
 
-### Code Formatting
+### Tests
 
 ```bash
-# Format with black
-black bot/
-
-# Lint with ruff
-ruff check bot/
-
-# Type checking with mypy
-mypy bot/
+pytest
 ```
 
-### Hot Reloading
+The tests don't connect to Discord or use the database in your `.env`. They check the configuration, the database, the
+migrations, startup and shutdown, and that all cogs load with valid slash commands. That includes the cogs you add.
+`tests/test_commands.py` shows how to test a slash command with a fake interaction.
 
-While the bot is running, you can reload cogs without restarting using the `/reload` slash command in Discord:
-
-```
-/reload general  # Reloads the general cog
-```
-
-## Docker Deployment
-
-### Building the Image
+The database tests use SQLite, and also PostgreSQL when you set `TEST_POSTGRES_URL`. Use an empty database, because
+**the tests delete the bot's tables**:
 
 ```bash
-docker build -t discord-bot:latest .
+docker run --rm -d --name bot-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:5433:5432 postgres:17-alpine
+TEST_POSTGRES_URL=postgresql://postgres:test@localhost:5433/postgres pytest
+docker stop bot-test-db
 ```
 
-### Using Docker Compose
+### Code Quality
 
 ```bash
-# Start all services
+black .                      # Format the code
+ruff check .                 # Find mistakes and sort imports (add --fix to fix them)
+mypy bot main.py tests       # Check the types
+```
+
+To run black and ruff automatically before every commit, run `pre-commit install` once.
+
+The settings are in `pyproject.toml`. Lines can be 120 characters long, and mypy isn't strict: it checks the type hints
+you write, but doesn't require them everywhere.
+
+<details>
+<summary>Format automatically in PyCharm</summary>
+
+Go to **Settings > Tools > Black** and check **On code reformat**. The "Reformat Code" action now uses black with the
+settings of this project.
+
+![Black settings in PyCharm](resources/images/use-black-formatter-setting.png)
+
+</details>
+
+### Dependencies
+
+`requirements.in` and `requirements-dev.in` list the dependencies. `requirements.txt` and `requirements-dev.txt` are
+lock files with the exact versions of everything that gets installed, so your computer, CI and Docker all use the same.
+
+To add, remove or change a dependency, edit the `.in` file and update the lock files with
+[uv](https://docs.astral.sh/uv/) (`pip install uv`):
+
+```bash
+uv pip compile --universal --python-version 3.11 requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.11 requirements-dev.in -o requirements-dev.txt
+pip install -r requirements-dev.txt
+```
+
+Versions that are already locked stay the same. Add `--upgrade` to both `uv` commands to update everything, or
+`--upgrade-package aiohttp` for one package. discord.py has a fixed version in `requirements.in`, because new versions
+can change how your bot works. Change it there to update it.
+
+### GitHub Actions
+
+`.github/workflows/ci.yml` runs the tests and the tools above on every pull request and push to `main`. It also checks
+the lock files and builds the Docker image. Dependabot opens pull requests for outdated dependencies every month.
+
+## Deployment
+
+Your bot has to run somewhere all the time, for example on a small server (VPS). Docker Compose is the easiest way: it
+installs everything, and restarts the bot after a crash or reboot.
+
+On a server with [Docker](https://docs.docker.com/engine/install/), clone your repository, create a `.env` file and
+start the bot:
+
+```bash
+git clone https://github.com/<your-username>/<your-bot>.git
+cd <your-bot>
+cp .env.example .env         # Set at least DISCORD_TOKEN
 docker compose up -d
-
-# View logs
-docker compose logs -f bot
-
-# Restart bot
-docker compose restart bot
-
-# Stop all services
-docker compose down
-
-# Rebuild and restart
-docker compose up -d --build
 ```
 
-### Production Tips
+Use a separate Discord application for development. If your bot runs twice with the same token, both copies respond to
+every command.
 
-1. Use PostgreSQL instead of SQLite for better performance
-2. Set `ENVIRONMENT=production` in your `.env` file
-3. Use strong passwords for database credentials
-4. Enable log rotation to prevent disk space issues
-5. Use Docker secrets for sensitive data
-6. Back up your database regularly
+| Command                                     | Description                                  |
+|---------------------------------------------|----------------------------------------------|
+| `docker compose logs -f bot`                | Follow the logs                              |
+| `docker compose ps`                         | Show whether the bot is running and healthy  |
+| `git pull && docker compose up -d --build`  | Update to the latest version of your code    |
+| `docker compose stop`                       | Stop the bot until you start it again        |
+| `docker compose down`                       | Stop the bot and remove the containers       |
+
+Run `!sync` after an update that changes slash commands.
+
+### PostgreSQL with Docker
+
+SQLite is fine for most bots. To use PostgreSQL instead, change these settings in `.env` before you start the bot.
+Compose then starts a PostgreSQL container too:
+
+```env
+DATABASE_TYPE=postgresql
+POSTGRES_PASSWORD=<a strong password>
+COMPOSE_PROFILES=postgres
+```
+
+PostgreSQL only uses the password when it creates the database, so changing it in `.env` later isn't enough.
+
+### Data and Backups
+
+The database and log files are stored in Docker volumes, which are kept when you update the bot or run
+`docker compose down`. **`docker compose down -v` deletes them.**
+
+To back up SQLite, stop the bot first. SQLite writes recent changes to a separate file, so a copy made while the bot is
+running can be incomplete or corrupt:
+
+```bash
+docker compose stop bot
+docker compose cp bot:/app/data ./backups
+docker compose start bot
+```
+
+To back up PostgreSQL:
+
+```bash
+docker compose exec postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' > backup.sql
+```
+
+### Checklist
+
+- [ ] The token and passwords are only in `.env` on the server, not in your repository
+- [ ] `DATABASE_MIGRATIONS=true`, so changes to your models are applied when you update the bot. Did you start the bot
+      without it before? Then run `docker compose run --rm bot alembic stamp head` once, see [Migrations](#migrations)
+- [ ] `LOG_RETENTION_DAYS` is set, so the logs in the database don't keep growing (90 days in `.env.example`)
+- [ ] You make regular backups, and store them somewhere else
 
 ## Troubleshooting
 
-### Common Issues
+**The bot doesn't start**
 
-**Bot not starting:**
+- The error message tells you which setting is wrong. Also check the log file in `logs/`, or `docker compose logs bot`
+- "Privileged intents" error: enable the intents in the Developer Portal, or turn them off in `.env`
+- PostgreSQL: check that the database is running, and that `POSTGRES_HOST` is `localhost` when the bot runs without Docker
 
-- Check that `DISCORD_TOKEN` is set correctly in `.env`
-- Verify Python version is 3.11 or higher
-- Check logs in the `logs/` directory
+**Slash commands don't show up**
 
-**Database errors:**
+- Send `!sync` in a server with the bot. Only the bot owner can do this
+- Check the log for cogs that failed to load
+- Invite the bot again with the `applications.commands` scope
+- Restart Discord
 
-- Ensure the `data/` directory exists and is writable
-- For PostgreSQL, verify connection details and that the database is running
-- Check database health with `!dbhealth` command
+**Slash commands show up twice**
 
-**Commands not responding:**
+- They're synced both globally and to your server. Send `!sync clear` to remove the copies from the server
 
-- Verify bot has `MESSAGE_CONTENT` intent enabled in Discord Developer Portal
-- Check bot has necessary permissions in the server
-- Review command prefix in configuration
+**Prefix commands don't respond**
 
-**Slash commands not appearing:**
+- Enable the Message Content intent in the Developer Portal and in `.env`
+- Check the prefix of the server with `/settings prefix`, or mention the bot instead
+- Check that the bot can read and send messages in the channel
 
-- Run `!sync` to sync commands globally (takes up to 1 hour)
-- Use `!sync ~` for instant sync in current guild (for testing)
-- Verify bot has `applications.commands` scope
+**You want more details**
 
-### Debug Mode
-
-Enable debug mode for verbose logging:
-
-```env
-DEBUG_MODE=true
-LOG_LEVEL=DEBUG
-```
+- `LOG_LEVEL=DEBUG` shows the debug messages of the bot
+- `DEBUG_MODE=true` also shows more messages of discord.py and other libraries, and syncs the slash commands to
+  `DEV_GUILD_ID` on startup
 
 ## Contributing
 
-Feel free to submit issues and pull requests to improve this template!
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+Found a bug in the template, or have an idea to improve it? Open an
+[issue](https://github.com/vhjan/DiscordPyBotTemplate/issues) or a pull request. For questions about discord.py itself,
+see the [documentation](https://discordpy.readthedocs.io/) or the [discord.py server](https://discord.gg/dpy).
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+[MIT](LICENSE). You can use this template for any bot, including commercial and closed-source ones, as long as you keep
+the copyright notice.
 
-## Support
-
-- **Documentation:** [discord.py docs](https://discordpy.readthedocs.io/)
-- **Discord.py Server:** [discord.gg/dpy](https://discord.gg/dpy)
-- **Issues:** [GitHub Issues](https://github.com/jvherck/DiscordPyBotTemplate/issues)
-
-## Credits
-
-Created by [Jan Van Herck](https://github.com/jvherck)
-
-Built with:
-
-- [discord.py](https://github.com/Rapptz/discord.py) - Discord API wrapper
-- [SQLAlchemy](https://www.sqlalchemy.org/) - Database ORM
-- [Pydantic](https://docs.pydantic.dev/) - Configuration management
-- [colorlog](https://github.com/borntyping/python-colorlog) - Colored logging
+Created by [Jan Van Herck](https://github.com/vhjan), and built with
+[discord.py](https://github.com/Rapptz/discord.py), [SQLAlchemy](https://www.sqlalchemy.org/),
+[Alembic](https://alembic.sqlalchemy.org/), [Pydantic](https://docs.pydantic.dev/) and
+[colorlog](https://github.com/borntyping/python-colorlog).

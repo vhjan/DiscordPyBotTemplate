@@ -2,17 +2,20 @@
 General commands cog.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations
 
+import math
 import platform
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 from discord.ext import commands
+
+from bot.database.models import GuildConfig
 
 if TYPE_CHECKING:
     from bot.core.bot import DiscordBot
@@ -33,12 +36,17 @@ class General(commands.Cog):
     @app_commands.command(name="ping", description="Check bot latency")
     async def ping(self, interaction: discord.Interaction) -> None:
         """Check bot latency."""
-        latency = round(self.bot.latency * 1000)
-        await interaction.response.send_message(f"🏓 Pong! Latency: {latency}ms")
+        # The latency isn't a finite number until Discord has answered the first heartbeat
+        latency = f"{self.bot.latency * 1000:.0f}ms" if math.isfinite(self.bot.latency) else "not measured yet"
+        await interaction.response.send_message(f"🏓 Pong! Latency: {latency}")
 
     @app_commands.command(name="info", description="Display bot information")
     async def info(self, interaction: discord.Interaction) -> None:
         """Display bot information."""
+        prefix = self.bot.config.discord_prefix
+        if interaction.guild_id:
+            prefix = await self.bot.get_guild_prefix(interaction.guild_id) or prefix
+
         embed = discord.Embed(
             title=f"{self.bot.config.bot_name} Information",
             color=discord.Color.blue(),
@@ -47,11 +55,15 @@ class General(commands.Cog):
 
         embed.add_field(name="Version", value=self.bot.config.bot_version, inline=True)
         embed.add_field(name="Environment", value=self.bot.config.environment.value, inline=True)
-        embed.add_field(name="Prefix", value=self.bot.config.discord_prefix, inline=True)
+        embed.add_field(name="Prefix", value=prefix, inline=True)
 
         embed.add_field(name="Guilds", value=len(self.bot.guilds), inline=True)
         embed.add_field(name="Users", value=len(self.bot.users), inline=True)
-        embed.add_field(name="Commands", value=len(self.bot.commands), inline=True)
+        embed.add_field(
+            name="Commands",
+            value=f"{len(self.bot.tree.get_commands())} slash, {len(self.bot.commands)} prefix",
+            inline=True,
+        )
 
         if self.bot.uptime:
             hours, remainder = divmod(int(self.bot.uptime), 3600)
@@ -66,13 +78,8 @@ class General(commands.Cog):
             inline=True,
         )
 
-        if self.bot.user.avatar:
-            embed.set_thumbnail(url=self.bot.user.avatar.url)
-
-        embed.set_footer(
-            text=f"Requested by {interaction.user}",
-            icon_url=interaction.user.avatar.url if interaction.user.avatar else None,
-        )
+        embed.set_thumbnail(url=self.bot.user.display_avatar.url)
+        embed.set_footer(text=f"Requested by {interaction.user}", icon_url=interaction.user.display_avatar.url)
 
         await interaction.response.send_message(embed=embed)
 
@@ -89,7 +96,8 @@ class General(commands.Cog):
         )
 
         embed.add_field(name="Server ID", value=guild.id, inline=True)
-        embed.add_field(name="Owner", value=guild.owner.mention, inline=True)
+        # owner_id instead of owner: guild.owner is None when the member isn't cached
+        embed.add_field(name="Owner", value=f"<@{guild.owner_id}>", inline=True)
         embed.add_field(
             name="Created",
             value=discord.utils.format_dt(guild.created_at, style="R"),
@@ -113,19 +121,14 @@ class General(commands.Cog):
         """Handle bot joining a new guild."""
         self.bot.logger.info(f"Joined new guild: {guild.name} (ID: {guild.id})")
 
-        # Create default guild config
+        # Create default guild config (the bot may have been in this guild before, so check first)
         if self.bot.db:
             try:
-                from bot.database.models import GuildConfig
-
-                guild_config = GuildConfig(
-                    guild_id=guild.id,
-                    prefix=self.bot.config.discord_prefix,
-                )
-                await self.bot.db.create(guild_config)
-                self.bot.logger.info(f"Created config for guild {guild.id}")
-            except Exception as e:
-                self.bot.logger.error(f"Failed to create guild config: {e}")
+                if await self.bot.db.get(GuildConfig, guild.id) is None:
+                    await self.bot.db.create(GuildConfig(guild_id=guild.id, timezone=self.bot.config.timezone))
+                    self.bot.logger.info(f"Created config for guild {guild.id}")
+            except Exception:
+                self.bot.logger.exception("Failed to create guild config")
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild: discord.Guild) -> None:

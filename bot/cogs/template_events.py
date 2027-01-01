@@ -1,19 +1,20 @@
 """
 Template cog showing how to handle Discord events and messages.
 
-This is a template file - copy and modify it to create your own event handler cogs.
-To use this template, remove it from IGNORED_COGS in your .env file.
+This is an example: copy it to a new file in bot/cogs/ and change it to create your own cog.
+To try it as it is, remove it from IGNORED_COGS in your .env file.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations
 
+import datetime
 from typing import TYPE_CHECKING
 
 import discord
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 if TYPE_CHECKING:
     from bot.core.bot import DiscordBot
@@ -30,6 +31,39 @@ class TemplateEvents(commands.Cog):
             bot: The bot instance
         """
         self.bot = bot
+
+    async def cog_load(self) -> None:
+        """Called when the cog is loaded. Start background tasks here."""
+        self.status_report.start()
+        self.daily_task.start()
+
+    async def cog_unload(self) -> None:
+        """Called when the cog is unloaded. Always stop background tasks here, or they keep running."""
+        self.status_report.cancel()
+        self.daily_task.cancel()
+
+    @tasks.loop(minutes=30)
+    async def status_report(self) -> None:
+        """
+        Background task that runs every 30 minutes.
+
+        Exceptions are logged and stop the loop, unless you add them with `status_report.add_exception_type(...)`.
+        """
+        self.bot.logger.info(f"Status: {len(self.bot.guilds)} guilds, latency {self.bot.latency * 1000:.0f}ms")
+
+    @status_report.before_loop
+    async def before_status_report(self) -> None:
+        """Wait until the bot is connected before the first run (the cache is empty before that)."""
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(time=datetime.time(hour=0, minute=0, tzinfo=datetime.UTC))
+    async def daily_task(self) -> None:
+        """
+        Background task that runs every day at midnight UTC.
+
+        Use `time=[...]` to run at multiple times a day, and `self.bot.config.tzinfo` for the configured timezone.
+        """
+        self.bot.logger.info("Running daily task")
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:

@@ -1,0 +1,11 @@
+# Development dependencies (formatting, linting, type checking, tests).
+# See requirements.in for how to update the lock files.
+-r requirements.in
+-c requirements.txt
+
+black>=25.0.0
+ruff>=0.14.0
+mypy>=1.18.0
+pre-commit>=4.3.0
+pytest>=8.4.0
+pytest-asyncio>=1.2.0

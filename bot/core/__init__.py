@@ -2,7 +2,7 @@
 Core bot functionality.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from bot.core.bot import DiscordBot

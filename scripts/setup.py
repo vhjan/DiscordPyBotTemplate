@@ -2,11 +2,14 @@
 Setup script for easy project initialization.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
+import shutil
 import sys
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 def main():
@@ -15,19 +18,19 @@ def main():
     print("=" * 50)
 
     # Check Python version
-    if sys.version_info < (3, 11, 0):
+    if sys.version_info < (3, 11, 0):  # noqa: UP036 (this script may be run with an older Python)
         print("❌ Python 3.11 or higher is required!")
         print(f"   Current version: {sys.version}")
         sys.exit(1)
     print(f"✅ Python version: {sys.version.split()[0]}")
 
     # Create .env if it doesn't exist
-    env_path = Path(".env")
-    env_example_path = Path(".env.example")
+    env_path = PROJECT_ROOT / ".env"
+    env_example_path = PROJECT_ROOT / ".env.example"
 
     if not env_path.exists() and env_example_path.exists():
         print("\n📝 Creating .env file from .env.example...")
-        env_path.write_text(env_example_path.read_text())
+        shutil.copyfile(env_example_path, env_path)
         print("✅ .env file created")
         print("⚠️  Don't forget to add your DISCORD_TOKEN!")
     elif env_path.exists():
@@ -37,10 +40,10 @@ def main():
 
     # Create required directories
     print("\n📁 Creating required directories...")
-    directories = ["logs", "data", "bot/cogs"]
+    directories = ["logs", "data"]
     for directory in directories:
-        Path(directory).mkdir(parents=True, exist_ok=True)
-        print(f"✅ Created {directory}/")
+        (PROJECT_ROOT / directory).mkdir(exist_ok=True)
+        print(f"✅ {directory}/")
 
     # Check if virtual environment is active
     print("\n🔍 Checking virtual environment...")
@@ -58,15 +61,15 @@ def main():
         print(f"✅ discord.py {discord.__version__} installed")
     except ImportError:
         print("❌ discord.py not installed")
-        print("   Run: pip install -r requirements.txt")
+        print("   Run: pip install -r requirements-dev.txt")
 
     print("\n" + "=" * 50)
-    print("✨ Setup complete!")
-    print("\nNext steps:")
-    print("1. Edit .env and add your DISCORD_TOKEN")
-    print("2. Install dependencies: pip install -r requirements.txt")
+    print("✨ Next steps:")
+    print("1. Fix the problems above, if there are any")
+    print("2. Edit .env and add your DISCORD_TOKEN")
     print("3. Run the bot: python main.py")
-    print("\n📚 For more information, see README.md")
+    print("4. Send !sync in your server, so Discord shows the slash commands")
+    print("\n📚 For more information, see Getting Started in README.md")
 
 
 if __name__ == "__main__":

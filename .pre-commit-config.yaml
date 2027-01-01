@@ -1,0 +1,30 @@
+# Copyright (c) 2026 Jan Van Herck
+# GitHub: https://github.com/vhjan
+
+# Runs the linters on changed files before every commit. Enable with: pre-commit install
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+        exclude: ^migrations/versions/
+
+  # Same versions as in your virtual environment, so results match the commands in the README and CI
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff
+        entry: ruff check --fix --force-exclude
+        language: system
+        types: [ python ]
+      - id: black
+        name: black
+        entry: black
+        language: system
+        types: [ python ]
+        exclude: ^migrations/versions/

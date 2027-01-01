@@ -1,8 +1,8 @@
 """
-Custom logging configuration with color support and rotation.
+Logging configuration with colored console output and rotating log files.
 
 Copyright (c) 2026 Jan Van Herck
-GitHub: https://github.com/jvherck
+GitHub: https://github.com/vhjan
 """
 
 from __future__ import annotations
@@ -18,33 +18,31 @@ import colorlog
 if TYPE_CHECKING:
     from bot.core.config import BotConfig
 
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-class BotLogger:
-    """Custom logger for the Discord bot."""
+# Handlers added by setup_logging, so calling it again replaces them instead of logging everything twice
+_handlers: list[logging.Handler] = []
 
-    def __init__(self, name: str, config: BotConfig):
-        """
-        Initialize the bot logger.
 
-        Args:
-            name: Logger name
-            config: Bot configuration
-        """
-        self.logger = logging.getLogger(name)
-        self.logger.setLevel(getattr(logging, config.log_level.value))
-        self.logger.handlers.clear()
-        self.logger.propagate = False
+def _build_handlers(config: BotConfig) -> list[logging.Handler]:
+    """
+    Build the console (colored) and optional rotating file handlers.
 
-        # Console handler with colors
-        console_handler = colorlog.StreamHandler(sys.stdout)
-        console_handler.setLevel(getattr(logging, config.log_level.value))
+    Args:
+        config: Bot configuration
 
-        console_formatter = colorlog.ColoredFormatter(
+    Returns:
+        List of configured handlers
+    """
+    # Console handler, only uses colors when the output is a terminal
+    console_handler = colorlog.StreamHandler(sys.stdout)
+    console_handler.setFormatter(
+        colorlog.ColoredFormatter(
             "%(log_color)s%(asctime)s%(reset)s | "
             "%(log_color)s%(levelname)-8s%(reset)s | "
             "%(cyan)s%(name)s%(reset)s | "
             "%(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
+            datefmt=DATE_FORMAT,
             log_colors={
                 "DEBUG": "blue",
                 "INFO": "green",
@@ -52,86 +50,61 @@ class BotLogger:
                 "ERROR": "red",
                 "CRITICAL": "red,bg_white",
             },
+            stream=sys.stdout,
         )
-        console_handler.setFormatter(console_formatter)
-        self.logger.addHandler(console_handler)
+    )
+    handlers: list[logging.Handler] = [console_handler]
 
-        # File handler with rotation
-        if config.log_to_file:
-            log_path = Path(config.log_file_path)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
+    # File handler with rotation
+    if config.log_to_file:
+        log_path = Path(config.log_file_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
 
-            file_handler = RotatingFileHandler(
-                filename=config.log_file_path,
-                maxBytes=config.log_max_bytes,
-                backupCount=config.log_backup_count,
-                encoding="utf-8",
-            )
-            file_handler.setLevel(getattr(logging, config.log_level.value))
+        file_handler = RotatingFileHandler(
+            filename=log_path,
+            maxBytes=config.log_max_bytes,
+            backupCount=config.log_backup_count,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s", datefmt=DATE_FORMAT)
+        )
+        handlers.append(file_handler)
 
-            file_formatter = logging.Formatter(
-                "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-            file_handler.setFormatter(file_formatter)
-            self.logger.addHandler(file_handler)
-
-    def debug(self, message: str, *args, **kwargs) -> None:
-        """Log debug message."""
-        self.logger.debug(message, *args, **kwargs)
-
-    def info(self, message: str, *args, **kwargs) -> None:
-        """Log info message."""
-        self.logger.info(message, *args, **kwargs)
-
-    def warning(self, message: str, *args, **kwargs) -> None:
-        """Log warning message."""
-        self.logger.warning(message, *args, **kwargs)
-
-    def error(self, message: str, *args, **kwargs) -> None:
-        """Log error message."""
-        self.logger.error(message, *args, **kwargs)
-
-    def critical(self, message: str, *args, **kwargs) -> None:
-        """Log critical message."""
-        self.logger.critical(message, *args, **kwargs)
-
-    def exception(self, message: str, *args, **kwargs) -> None:
-        """Log exception with traceback."""
-        self.logger.exception(message, *args, **kwargs)
+    return handlers
 
 
-def setup_logger(name: str, config: BotConfig) -> BotLogger:
+def setup_logging(config: BotConfig) -> logging.Logger:
     """
-    Set up and return a configured logger.
+    Configure logging for the bot and all libraries.
+
+    The handlers are added to the root logger, so everything ends up in the same console and log file: the bot,
+    discord.py, SQLAlchemy, asyncio, and any `logging.getLogger(__name__)` in your own modules.
 
     Args:
-        name: Logger name
         config: Bot configuration
 
     Returns:
-        Configured BotLogger instance
+        The logger of the bot, also available as `bot.logger`
     """
-    return BotLogger(name, config)
+    root = logging.getLogger()
+    for handler in _handlers:
+        root.removeHandler(handler)
+        handler.close()
+    _handlers[:] = _build_handlers(config)
+    for handler in _handlers:
+        root.addHandler(handler)
 
+    level = logging.getLevelNamesMapping()[config.log_level.value]
+    # Libraries are noisy: only show their warnings and errors, unless in debug mode
+    library_level = max(level, logging.INFO if config.debug_mode else logging.WARNING)
+    root.setLevel(library_level)
+    logging.getLogger("discord").setLevel(library_level)
+    # INFO logs all SQL queries
+    logging.getLogger("sqlalchemy.engine").setLevel(library_level)
 
-def setup_discord_logging(config: BotConfig) -> None:
-    """
-    Configure Discord.py library logging.
-
-    Args:
-        config: Bot configuration
-    """
-    discord_logger = logging.getLogger("discord")
-    discord_logger.setLevel(logging.INFO if config.debug_mode else logging.WARNING)
-
-    # Only add handlers if none exist
-    if not discord_logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s | %(levelname)-8s | discord | %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-        )
-        discord_logger.addHandler(handler)
+    # "bot" is the parent of all `logging.getLogger(__name__)` loggers in this package
+    logging.getLogger("bot").setLevel(level)
+    logger = logging.getLogger(config.bot_name)
+    logger.setLevel(level)
+    return logger
