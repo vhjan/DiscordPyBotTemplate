@@ -7,8 +7,8 @@ Covers:
 - Components v2 layouts with containers, sections, images and separators (ui.LayoutView, discord.py 2.6+)
 - Modals with labels, selects, radio groups and checkboxes (discord.py 2.7+)
 
-This is a template file - copy and modify it to create your own UI cogs.
-To use this template, remove it from IGNORED_COGS in your .env file.
+This is an example: copy it to a new file in bot/cogs/ and change it to create your own cog.
+To try it as it is, remove it from IGNORED_COGS in your .env file.
 
 Copyright (c) 2026 Jan Van Herck
 GitHub: https://github.com/vhjan

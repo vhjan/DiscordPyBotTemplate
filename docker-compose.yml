@@ -2,7 +2,7 @@
 # GitHub: https://github.com/vhjan
 
 # SQLite (default):  docker compose up -d
-# PostgreSQL:        set DATABASE_TYPE=postgresql in .env, then: docker compose --profile postgres up -d
+# PostgreSQL:        set DATABASE_TYPE=postgresql and COMPOSE_PROFILES=postgres in .env, then use the same command
 
 name: DiscordBot
 
@@ -36,7 +36,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # PostgreSQL database (optional, enable with --profile postgres)
+  # PostgreSQL database (optional, enable with COMPOSE_PROFILES=postgres in .env)
   postgres:
     image: postgres:17-alpine
     container_name: discord-bot-postgres

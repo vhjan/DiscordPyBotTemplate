@@ -41,7 +41,7 @@ COGS_PACKAGE = "bot.cogs"
 
 class DiscordBot(commands.Bot):
     """
-    Main Discord bot class with enterprise-level features.
+    Main Discord bot class.
 
     This class extends discord.ext.commands.Bot with:
     - Configuration management

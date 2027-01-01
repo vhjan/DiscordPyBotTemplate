@@ -51,7 +51,7 @@ class Base(DeclarativeBase):
 
 
 class GuildConfig(Base):
-    """Guild-specific configuration."""
+    """Guild-specific configuration. The bot only uses the prefix, the other columns are examples."""
 
     __tablename__ = "guild_config"
 

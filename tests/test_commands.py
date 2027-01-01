@@ -57,11 +57,16 @@ async def test_hybrid_command_counts_once(bot: DiscordBot, monkeypatch: pytest.M
     monkeypatch.setattr(bot, "check_rate_limit", check_rate_limit)
     monkeypatch.setattr("discord.ext.commands.Context.send", AsyncMock())
 
-    await run_command(bot, "echo", text="hi")
+    @bot.hybrid_command()
+    async def repeat(ctx: commands.Context, text: str) -> None:
+        """Repeat a message."""
+        await ctx.send(text)
+
+    await run_command(bot, "repeat", text="hi")
 
     check_rate_limit.assert_called_once()
     [log] = await bot.db.get_all(CommandLog)
-    assert (log.command_name, log.command_args, log.is_slash_command) == ("echo", "text=hi", True)
+    assert (log.command_name, log.command_args, log.is_slash_command) == ("repeat", "text=hi", True)
 
 
 async def test_unexpected_error_is_reported(bot: DiscordBot) -> None:
