@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 from discord import app_commands
+from discord.ext import commands
 
 from bot.core.bot import DiscordBot
 from bot.database.models import CommandLog, ErrorLog
@@ -85,6 +86,37 @@ async def test_own_error_handler_replaces_the_global_one(bot: DiscordBot) -> Non
         await interaction.response.send_message("handled it myself")
 
     assert reply(await run_command(bot, "handled")) == "handled it myself"
+
+
+async def test_hybrid_command_uses_the_error_handler_of_its_cog(bot: DiscordBot) -> None:
+    """discord.py doesn't call app command error handlers for hybrid commands."""
+
+    class Handled(commands.Cog):
+        @commands.hybrid_command()
+        async def broken(self, ctx: commands.Context) -> None:
+            """Fails."""
+            raise RuntimeError("boom")
+
+        async def cog_app_command_error(
+            self, interaction: discord.Interaction, error: app_commands.AppCommandError
+        ) -> None:
+            await interaction.response.send_message("handled it myself")
+
+    await bot.add_cog(Handled())
+    assert reply(await run_command(bot, "broken")) == "handled it myself"
+    [log] = await bot.db.get_all(CommandLog)
+    assert log.success is False
+
+
+async def test_hybrid_command_error_without_handler_is_reported(bot: DiscordBot) -> None:
+    @bot.hybrid_command()
+    async def broken(ctx: commands.Context) -> None:
+        """Fails."""
+        raise RuntimeError("boom")
+
+    assert "An error occurred" in reply(await run_command(bot, "broken"))
+    [error] = await bot.db.get_all(ErrorLog)
+    assert error.error_type == "RuntimeError"
 
 
 async def test_rate_limited_command_does_not_run(bot: DiscordBot, monkeypatch: pytest.MonkeyPatch) -> None:

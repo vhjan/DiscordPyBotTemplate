@@ -28,8 +28,13 @@ POSTGRES_URL = os.environ.get("TEST_POSTGRES_URL")
 
 
 def make_config(**overrides: Any) -> BotConfig:
-    """Create a config that ignores the local .env file."""
-    defaults: dict[str, Any] = {"discord_token": "test-token", "log_to_file": False}
+    """Create a config that ignores the local .env file, and never uses the database in the environment variables."""
+    defaults: dict[str, Any] = {
+        "discord_token": "test-token",
+        "log_to_file": False,
+        "database_type": "sqlite",
+        "database_url": None,
+    }
     return BotConfig(_env_file=None, **(defaults | overrides))  # type: ignore[call-arg]
 
 

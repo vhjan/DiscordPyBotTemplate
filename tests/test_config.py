@@ -53,6 +53,10 @@ def test_postgres_ignores_sqlite_url() -> None:
         ("postgres://u:p%40ss@host/db", "postgresql+asyncpg://u:p%40ss@host/db"),
         ("postgresql://u:p@host/db", "postgresql+asyncpg://u:p@host/db"),
         ("postgresql://u:p@host/db?sslmode=require", "postgresql+asyncpg://u:p@host/db?ssl=require"),
+        (
+            "postgresql://u:p@host/db?sslmode=require&channel_binding=require",
+            "postgresql+asyncpg://u:p@host/db?ssl=require",
+        ),
     ],
 )
 def test_postgres_url_is_normalized(url: str, expected: str) -> None:
@@ -67,6 +71,21 @@ def test_postgres_url_is_normalized(url: str, expected: str) -> None:
 def test_wrong_database_url_fails(database_type: str, url: str) -> None:
     """Never fall back to another database silently, and don't print the password."""
     with pytest.raises(ValidationError, match="DATABASE_URL") as error:
+        make_config(database_type=database_type, database_url=url)
+    assert "hunter2" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("database_type", "url", "message"),
+    [
+        ("sqlite", "sqlite+pysqlite:///data/bot.db", r"sqlite\+aiosqlite"),
+        ("postgresql", "postgresql+psycopg2://u:hunter2@host/db", r"postgresql\+asyncpg"),
+        ("postgresql", "postgresql://u:hunter2@host/db?pgbouncer=true", "pgbouncer"),
+    ],
+)
+def test_unsupported_database_url_fails(database_type: str, url: str, message: str) -> None:
+    """Explain what's wrong, instead of crashing later when the bot connects to the database."""
+    with pytest.raises(ValidationError, match=message) as error:
         make_config(database_type=database_type, database_url=url)
     assert "hunter2" not in str(error.value)
 

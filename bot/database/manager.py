@@ -8,14 +8,16 @@ GitHub: https://github.com/vhjan
 from __future__ import annotations
 
 import logging
+from argparse import Namespace
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from sqlalchemy import Connection, delete, event, make_url, select, text
+from sqlalchemy import Connection, delete, event, inspect, make_url, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import make_transient
 
 from bot.database.models import Base, CommandLog, ErrorLog
 
@@ -28,18 +30,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
 
 
-def run_migrations(connection: Connection, revision: str = "head") -> None:
+def run_migrations(connection: Connection, revision: str = "head", x_arguments: list[str] | None = None) -> None:
     """
     Upgrade the database to the given Alembic revision using an existing connection.
 
     Args:
         connection: Synchronous connection (use `AsyncConnection.run_sync`)
         revision: Target revision (default: latest)
+        x_arguments: Extra arguments for the migrations, like `alembic -x name=value`
     """
     from alembic import command
     from alembic.config import Config
 
-    alembic_config = Config(ALEMBIC_INI)
+    alembic_config = Config(ALEMBIC_INI, cmd_opts=Namespace(x=x_arguments))
     alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
     # Picked up by migrations/env.py, so it reuses this connection instead of creating its own engine
     alembic_config.attributes["connection"] = connection
@@ -204,29 +207,43 @@ class DatabaseManager:
         """
         Update a record, or insert it if no record with the same primary key exists yet.
 
+        Only writes the attributes you changed, so changes that were made to the other columns in the meantime
+        are kept.
+
         Args:
-            instance: Model instance to update (may come from another session)
+            instance: Model instance to update, either returned by this manager or newly created
 
         Returns:
-            Updated model instance
+            Updated model instance (the same object, unless you passed a newly created one)
         """
         async with self.get_session() as session:
-            instance = await session.merge(instance)
+            state = inspect(instance)
+            if state.identity is None:
+                # New object: look up the record by primary key, and insert it if it doesn't exist
+                instance = await session.merge(instance)
+            else:
+                primary_key = state.mapper.primary_key
+                conditions = [column == value for column, value in zip(primary_key, state.identity, strict=True)]
+                if (await session.execute(select(*primary_key).where(*conditions))).first() is None:
+                    make_transient(instance)  # Deleted in the meantime, so insert it again
+                session.add(instance)
             await session.commit()
             await session.refresh(instance)
             return instance
 
     async def delete(self, instance: T) -> None:
         """
-        Delete a record.
+        Delete a record. Does nothing if it's already deleted.
 
         Args:
             instance: Model instance to delete
         """
-        async with self.get_session() as session:
-            # Merge first, the instance usually comes from another (closed) session
-            await session.delete(await session.merge(instance))
-            await session.commit()
+        async with self.session() as session:
+            # Load it first, the instance usually comes from another (closed) session
+            primary_key = inspect(instance).mapper.primary_key_from_instance(instance)
+            current = await session.get(type(instance), tuple(primary_key))
+            if current is not None:
+                await session.delete(current)
 
     async def get_all(self, model: type[T], limit: int | None = None) -> list[T]:
         """

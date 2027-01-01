@@ -64,6 +64,39 @@ def test_sigterm_closes_the_bot(config: BotConfig, closed: list[str], use_uvloop
     assert closed == ["database"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM handlers")
+@pytest.mark.parametrize("first", ["sigterm", "command"])
+def test_sigterm_while_shutting_down_is_ignored(config: BotConfig, closed: list[str], first: str) -> None:
+    """A second signal must not interrupt the cleanup."""
+    bot = DiscordBot(config=config)
+    tasks = []
+
+    def shut_down_twice() -> None:
+        if first == "sigterm":
+            os.kill(os.getpid(), signal.SIGTERM)
+        else:
+            tasks.append(asyncio.ensure_future(bot.close()))
+        asyncio.get_running_loop().call_later(0.03, os.kill, os.getpid(), signal.SIGTERM)
+
+    bot.on_fake_start = shut_down_twice
+    bot.run()
+    assert closed == ["database"]
+
+
+def test_async_with_waits_for_the_cleanup(config: BotConfig, closed: list[str]) -> None:
+    """The README recommends `async with bot` for bots that run inside another application."""
+    bot = DiscordBot(config=config)
+    tasks = []
+    bot.on_fake_start = lambda: tasks.append(asyncio.ensure_future(bot.close()))
+
+    async def main() -> None:
+        async with bot:
+            await bot.start()
+
+    asyncio.run(main())
+    assert closed == ["database"]
+
+
 def test_run_without_token() -> None:
     with pytest.raises(ValueError, match="DISCORD_TOKEN"):
         DiscordBot(config=make_config(discord_token=None)).run()

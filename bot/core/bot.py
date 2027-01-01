@@ -417,6 +417,9 @@ class DiscordBot(commands.Bot):
 
         # Hybrid command used as slash command, that failed with an app command error
         if isinstance(error, commands.HybridCommandError) and ctx.interaction and not has_own_handler:
+            # discord.py only calls these handlers (e.g. cog_app_command_error) for regular slash commands
+            if isinstance(ctx.interaction.command, app_commands.Command):
+                await ctx.interaction.command._invoke_error_handlers(ctx.interaction, error.original)
             await self.tree.on_error(ctx.interaction, error.original)
             return
 
@@ -660,6 +663,11 @@ class DiscordBot(commands.Bot):
         # shield: finish the cleanup, even if the command or task that called close() is cancelled
         await asyncio.shield(self._shutdown_task)
 
+    async def __aexit__(self, *args: Any) -> None:
+        """Close the bot at the end of `async with bot`, and wait until the database is closed too."""
+        # discord.py only waits for its own part when close() was already called, e.g. by /admin shutdown
+        await self.close()
+
     async def _shutdown(self) -> None:
         """Disconnect from Discord and close the database."""
         self.logger.info("Shutting down bot...")
@@ -708,8 +716,10 @@ class DiscordBot(commands.Bot):
 
         def on_sigterm() -> None:
             nonlocal terminated
-            terminated = True
             self.logger.info("Received SIGTERM")
+            if terminated or self._shutdown_task:
+                return  # Already shutting down, cancelling again would interrupt the cleanup
+            terminated = True
             main_task.cancel()
 
         # Sent by `docker stop` and systemd. Without a handler, the process is killed without any cleanup.
@@ -723,8 +733,6 @@ class DiscordBot(commands.Bot):
             except asyncio.CancelledError:
                 if not terminated:
                     raise
-            finally:
-                await self.close()
 
     def _run(self, runner: Callable[[Coroutine[Any, Any, None]], None], token: str | None) -> None:
         """Run the bot with the given event loop runner until it's stopped."""

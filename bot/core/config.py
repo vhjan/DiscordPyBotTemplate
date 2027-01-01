@@ -78,6 +78,19 @@ class DatabaseType(CaseInsensitiveStrEnum):
 
 
 DEFAULT_SQLITE_URL = "sqlite+aiosqlite:///data/bot.db"
+# Options asyncpg accepts as text in the query string of DATABASE_URL (`sslmode` is converted to `ssl`)
+POSTGRES_URL_OPTIONS = {
+    "gsslib",
+    "host",
+    "krbsrvname",
+    "passfile",
+    "port",
+    "prepared_statement_cache_size",
+    "service",
+    "servicefile",
+    "ssl",
+    "target_session_attrs",
+}
 
 
 class BaseSettings(PydanticBaseSettings):
@@ -216,19 +229,26 @@ class BotConfig(BaseSettings):
             url = self._build_postgres_url(url)
         elif url is None:
             url = make_url(DEFAULT_SQLITE_URL)
-        elif not url.drivername.startswith("sqlite"):
+        elif url.get_backend_name() != "sqlite":
             # Falling back to SQLite here would silently store data in the wrong database
             raise ValueError(f"DATABASE_URL is a {url.drivername} URL, but DATABASE_TYPE is sqlite")
-        elif url.drivername == "sqlite":
-            url = url.set(drivername="sqlite+aiosqlite")
+        else:
+            url = self._set_async_driver(url, "sqlite+aiosqlite")
 
         self.database_url = url.render_as_string(hide_password=False)
         return self
 
+    @staticmethod
+    def _set_async_driver(url: URL, drivername: str) -> URL:
+        """Use the async driver if the URL has none, and reject other drivers (they'd only fail on startup)."""
+        if "+" in url.drivername and url.drivername != drivername:
+            raise ValueError(f"DATABASE_URL uses the unsupported driver {url.drivername}, use {drivername} instead")
+        return url.set(drivername=drivername)
+
     def _build_postgres_url(self, url: URL | None) -> URL:
         """Normalize a PostgreSQL DATABASE_URL, or build one from the POSTGRES_* settings."""
         # A SQLite URL is ignored, so switching databases only requires changing DATABASE_TYPE
-        if url is None or url.drivername.startswith("sqlite"):
+        if url is None or url.get_backend_name() == "sqlite":
             if not (self.postgres_user and self.postgres_password and self.postgres_db):
                 raise ValueError(
                     "DATABASE_TYPE=postgresql requires either a postgresql DATABASE_URL or "
@@ -245,15 +265,24 @@ class BotConfig(BaseSettings):
             )
 
         # Hosting providers often hand out postgres:// URLs, which SQLAlchemy doesn't recognize
-        if url.drivername in ("postgres", "postgresql"):
-            url = url.set(drivername="postgresql+asyncpg")
-        elif not url.drivername.startswith("postgresql"):
+        if url.drivername == "postgres":
+            url = url.set(drivername="postgresql")
+        elif url.get_backend_name() != "postgresql":
             raise ValueError(f"DATABASE_URL is a {url.drivername} URL, but DATABASE_TYPE is postgresql")
+        url = self._set_async_driver(url, "postgresql+asyncpg")
 
         # asyncpg calls the libpq option `sslmode` just `ssl`
-        if url.drivername == "postgresql+asyncpg" and "sslmode" in url.query:
+        if "sslmode" in url.query:
             sslmode = url.query["sslmode"]
             url = url.difference_update_query(["sslmode"]).update_query_pairs([("ssl", str(sslmode))])
+
+        # Part of the URLs of some providers (e.g. Neon), but asyncpg has no channel binding. `sslmode` still applies.
+        url = url.difference_update_query(["channel_binding"])
+
+        # asyncpg raises a confusing TypeError for options it doesn't know
+        unsupported = sorted(set(url.query) - POSTGRES_URL_OPTIONS)
+        if unsupported:
+            raise ValueError(f"DATABASE_URL has options that asyncpg doesn't support, remove: {', '.join(unsupported)}")
         return url
 
     @property

@@ -13,11 +13,12 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect
+from sqlalchemy import Connection, DateTime, bindparam, inspect, text
 from sqlalchemy.exc import StatementError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from bot.core.config import BotConfig, DatabaseType
-from bot.database.manager import ALEMBIC_INI, DatabaseManager
+from bot.database.manager import ALEMBIC_INI, DatabaseManager, run_migrations
 from bot.database.models import Base, CommandLog, ErrorLog, GuildConfig, UserData, utcnow
 from bot.utils.logger import setup_logging
 from tests.conftest import drop_tables, make_config
@@ -115,9 +116,86 @@ async def test_delete_old_logs(db: DatabaseManager) -> None:
     assert [log.error_message for log in await db.get_all(ErrorLog)] == ["1 days"]
 
 
-def test_migrations_match_models(tmp_path: Path, monkeypatch) -> None:
+def test_migrations_match_models(tmp_path: Path) -> None:
     """Fails when a model was changed without generating a migration (`alembic revision --autogenerate`)."""
-    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'bot.db'}")
     alembic_config = Config(ALEMBIC_INI)
+    # Set the URL directly, otherwise the migrations run on the database in your .env
+    alembic_config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path / 'bot.db'}")
     command.upgrade(alembic_config, "head")
     command.check(alembic_config)
+
+
+async def test_upgrade_from_before_migrations(db_config: BotConfig) -> None:
+    """Databases from before the template had migrations are stamped as the first revision, and then upgraded."""
+    created_at = datetime(2026, 1, 1, 12, tzinfo=UTC)
+    manager = DatabaseManager(db_config, setup_logging(db_config))
+    # Connect without creating the tables
+    manager.engine = create_async_engine(db_config.database_url)
+    manager.session_factory = async_sessionmaker(manager.engine, expire_on_commit=False)
+
+    def upgrade(connection: Connection) -> None:
+        if connection.dialect.name == "postgresql":
+            # Stored as UTC, so the timezone of the server must not change the converted values
+            connection.exec_driver_sql("SET TIME ZONE 'Europe/Brussels'")
+        run_migrations(connection, "7c1e5f0a94b3")
+        for guild_id, prefix in ((1, "!"), (2, "?")):
+            connection.execute(
+                text(
+                    "INSERT INTO guild_config VALUES (:id, :prefix, 'en', 'UTC', NULL, NULL, NULL, :now, :now)"
+                ).bindparams(bindparam("now", type_=DateTime())),
+                {"id": guild_id, "prefix": prefix, "now": created_at.replace(tzinfo=None)},
+            )
+        run_migrations(connection, "head", x_arguments=["old_prefix=!"])
+        assert {index["name"] for index in inspect(connection).get_indexes("error_log")} == {"ix_error_log_timestamp"}
+
+    try:
+        async with manager.engine.begin() as conn:
+            await conn.run_sync(upgrade)
+        follows_default, custom = await manager.get_all(GuildConfig)
+        assert (follows_default.prefix, custom.prefix) == (None, "?")
+        assert follows_default.created_at == created_at
+    finally:
+        await drop_tables(manager)
+        await manager.close()
+
+
+async def test_update_only_writes_changes(db: DatabaseManager) -> None:
+    """Otherwise a command that loaded the record earlier would undo the changes of another command."""
+    await db.create(UserData(user_id=1, username="test"))
+    first, second = await db.get(UserData, 1), await db.get(UserData, 1)
+    assert first and second
+    first.level = 9
+    await db.update(first)
+    second.experience = 50
+    await db.update(second)
+    user = await db.get(UserData, 1)
+    assert (user.level, user.experience) == (9, 50)
+
+
+async def test_update_same_object_twice(db: DatabaseManager) -> None:
+    user = await db.create(UserData(user_id=1, username="test"))
+    updated_at = user.updated_at
+    for _ in range(2):
+        user.experience += 50
+        await db.update(user)
+        assert user.updated_at > updated_at
+        updated_at = user.updated_at
+    assert (await db.get(UserData, 1)).experience == 100
+
+
+async def test_update_new_object_keeps_other_columns(db: DatabaseManager) -> None:
+    await db.create(UserData(user_id=1, username="old", level=5))
+    await db.update(UserData(user_id=1, username="new"))
+    user = await db.get(UserData, 1)
+    assert (user.username, user.level) == ("new", 5)
+
+
+async def test_deleted_record(db: DatabaseManager) -> None:
+    """Deleting twice is fine (e.g. two users clicking the same button), and updating inserts the record again."""
+    user = await db.create(UserData(user_id=1, username="test", level=5))
+    await db.delete(user)
+    await db.delete(user)
+    user.experience = 50
+    await db.update(user)
+    user = await db.get(UserData, 1)
+    assert (user.level, user.experience) == (5, 50)
