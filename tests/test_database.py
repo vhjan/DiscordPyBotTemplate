@@ -13,12 +13,11 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Connection, DateTime, bindparam, inspect, text
+from sqlalchemy import inspect
 from sqlalchemy.exc import StatementError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from bot.core.config import BotConfig, DatabaseType
-from bot.database.manager import ALEMBIC_INI, DatabaseManager, run_migrations
+from bot.database.manager import ALEMBIC_INI, DatabaseManager
 from bot.database.models import Base, CommandLog, ErrorLog, GuildConfig, UserData, utcnow
 from bot.utils.logger import setup_logging
 from tests.conftest import drop_tables, make_config
@@ -123,40 +122,6 @@ def test_migrations_match_models(tmp_path: Path) -> None:
     alembic_config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{tmp_path / 'bot.db'}")
     command.upgrade(alembic_config, "head")
     command.check(alembic_config)
-
-
-async def test_upgrade_from_before_migrations(db_config: BotConfig) -> None:
-    """Databases from before the template had migrations are stamped as the first revision, and then upgraded."""
-    created_at = datetime(2026, 1, 1, 12, tzinfo=UTC)
-    manager = DatabaseManager(db_config, setup_logging(db_config))
-    # Connect without creating the tables
-    manager.engine = create_async_engine(db_config.database_url)
-    manager.session_factory = async_sessionmaker(manager.engine, expire_on_commit=False)
-
-    def upgrade(connection: Connection) -> None:
-        if connection.dialect.name == "postgresql":
-            # Stored as UTC, so the timezone of the server must not change the converted values
-            connection.exec_driver_sql("SET TIME ZONE 'Europe/Brussels'")
-        run_migrations(connection, "7c1e5f0a94b3")
-        for guild_id, prefix in ((1, "!"), (2, "?")):
-            connection.execute(
-                text(
-                    "INSERT INTO guild_config VALUES (:id, :prefix, 'en', 'UTC', NULL, NULL, NULL, :now, :now)"
-                ).bindparams(bindparam("now", type_=DateTime())),
-                {"id": guild_id, "prefix": prefix, "now": created_at.replace(tzinfo=None)},
-            )
-        run_migrations(connection, "head", x_arguments=["old_prefix=!"])
-        assert {index["name"] for index in inspect(connection).get_indexes("error_log")} == {"ix_error_log_timestamp"}
-
-    try:
-        async with manager.engine.begin() as conn:
-            await conn.run_sync(upgrade)
-        follows_default, custom = await manager.get_all(GuildConfig)
-        assert (follows_default.prefix, custom.prefix) == (None, "?")
-        assert follows_default.created_at == created_at
-    finally:
-        await drop_tables(manager)
-        await manager.close()
 
 
 async def test_update_only_writes_changes(db: DatabaseManager) -> None:

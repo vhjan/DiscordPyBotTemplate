@@ -8,7 +8,6 @@ GitHub: https://github.com/vhjan
 from __future__ import annotations
 
 import logging
-from argparse import Namespace
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -30,19 +29,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
 
 
-def run_migrations(connection: Connection, revision: str = "head", x_arguments: list[str] | None = None) -> None:
+def run_migrations(connection: Connection, revision: str = "head") -> None:
     """
     Upgrade the database to the given Alembic revision using an existing connection.
 
     Args:
         connection: Synchronous connection (use `AsyncConnection.run_sync`)
         revision: Target revision (default: latest)
-        x_arguments: Extra arguments for the migrations, like `alembic -x name=value`
     """
     from alembic import command
     from alembic.config import Config
 
-    alembic_config = Config(ALEMBIC_INI, cmd_opts=Namespace(x=x_arguments))
+    alembic_config = Config(ALEMBIC_INI)
     alembic_config.set_main_option("script_location", str(PROJECT_ROOT / "migrations"))
     # Picked up by migrations/env.py, so it reuses this connection instead of creating its own engine
     alembic_config.attributes["connection"] = connection
