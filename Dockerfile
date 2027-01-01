@@ -2,7 +2,7 @@
 # GitHub: https://github.com/vhjan
 
 # Multi-stage build for optimal image size
-FROM python:3.14-slim AS builder
+FROM python:3.15-slim AS builder
 
 # Set working directory
 WORKDIR /app
@@ -21,7 +21,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Production stage
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # Set environment variables
 ENV PYTHONUNBUFFERED=1 \
