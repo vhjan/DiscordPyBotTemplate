@@ -22,6 +22,7 @@ services:
     volumes:
       # Named volumes get the right permissions for the non-root user in the image. Bind mounts (./data:/app/data)
       # also work, but on Linux you have to create the folders first and make them writable for user ID 1000.
+      # Used ./data before? Copy it to the volume first, see "Upgrading from an Older Version" in the README.
       - bot_data:/app/data
       - bot_logs:/app/logs
     depends_on:

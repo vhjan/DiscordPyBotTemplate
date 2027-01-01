@@ -190,11 +190,46 @@ DiscordPyBotTemplate/
    ```
 
 The SQLite database and log files are stored in Docker volumes (`bot_data` and `bot_logs`), which are kept when you
-run `docker compose down`. **`docker compose down -v` deletes them.** To copy the database to the current folder:
+run `docker compose down`. **`docker compose down -v` deletes them.**
+
+To back up the SQLite database, stop the bot first. SQLite writes recent changes to a separate file, so a copy made while
+the bot is running can be incomplete or corrupt:
 
 ```bash
-docker compose cp bot:/app/data .
+docker compose stop bot
+docker compose cp bot:/app/data ./backups
+docker compose start bot
 ```
+
+### Upgrading from an Older Version
+
+Only needed if you already ran a version of this template without the `migrations/` folder. Back up your database first.
+
+1. **Stop the bot**, with Docker: `docker compose --profile postgres down`
+
+2. **Docker with SQLite: copy your data to the new volumes.** The database and logs used to be stored in `./data` and
+   `./logs`. They're now in Docker volumes that start out empty, so without this step the bot starts with a new database:
+
+   ```bash
+   docker compose build bot
+   docker compose run --rm --user root -v "$PWD/data:/old/data:ro" -v "$PWD/logs:/old/logs:ro" bot \
+     sh -c "cp -a /old/. /app/ && chown -R botuser:botuser /app/data /app/logs"
+   ```
+
+3. **Upgrade the database.** This converts the dates to timestamps with a timezone and adds the missing indexes:
+
+   ```bash
+   alembic stamp 7c1e5f0a94b3
+   alembic -x old_prefix='!' upgrade head
+   ```
+
+   With Docker, put `docker compose run --rm bot` in front of both commands (or
+   `docker compose --profile postgres run --rm bot` for PostgreSQL).
+
+   Replace `!` with the `DISCORD_PREFIX` you used until now. Older versions saved it as the custom prefix of every server,
+   which would keep those servers on the old prefix when you change `DISCORD_PREFIX`. `old_prefix` removes those copies.
+
+4. **Start the bot again**
 
 ## Configuration
 
@@ -253,8 +288,9 @@ LOG_RETENTION_DAYS=90
 # POSTGRES_PORT=5432
 ```
 
-`postgres://` and `postgresql://` URLs from hosting providers work as they are, including `?sslmode=require`.
-The bot refuses to start when `DATABASE_URL` doesn't match `DATABASE_TYPE`.
+`postgres://` and `postgresql://` URLs from hosting providers work with `?sslmode=require`. `channel_binding` is ignored,
+because asyncpg doesn't support it. The bot refuses to start when `DATABASE_URL` has other options asyncpg doesn't
+support, uses another driver than `aiosqlite` or `asyncpg`, or doesn't match `DATABASE_TYPE`.
 
 #### Logging Settings
 
@@ -529,7 +565,7 @@ await bot.db.create(user)
 
 # Update user data
 user.experience += 50
-await bot.db.update(user)  # Inserts the record if it doesn't exist yet
+await bot.db.update(user)  # Only writes what you changed, and inserts the record if it doesn't exist yet
 
 # Multiple operations in one transaction (rolled back if an exception is raised)
 async with bot.db.session() as session:
@@ -585,8 +621,9 @@ alembic downgrade -1
 Alembic reads the database URL from your `.env`, just like the bot. Set `DATABASE_MIGRATIONS=true` to let the bot
 run `alembic upgrade head` automatically on startup instead of `create_all` (recommended in production).
 
-> **Existing database?** If your tables were created by `create_all` before, mark the database as up to date once with
-> `alembic stamp head`, then use migrations from then on.
+> **Existing database?** If this version of the bot created your tables with `create_all`, mark the database as up to
+> date once with `alembic stamp head`, then use migrations from then on. If an older version created them, follow
+> [Upgrading from an Older Version](#upgrading-from-an-older-version) instead, because those tables are different.
 
 ### Built-in Commands
 
@@ -724,7 +761,7 @@ docker compose up -d --build
 4. Use strong passwords for database credentials
 5. Set `LOG_RETENTION_DAYS` so the command and error logs don't grow forever (log files are rotated automatically)
 6. Use Docker secrets for sensitive data
-7. Back up your database regularly
+7. Back up your database regularly (see [how to back up SQLite](#option-2-docker-setup))
 8. Check `docker ps`: the container is marked `unhealthy` when the bot loses its connection to Discord
 
 ## Troubleshooting
